@@ -161,12 +161,15 @@ def test_cleanup_kills_stubborn_owned_child_without_touching_other_process(tmp_p
         assert result["forced"]
         assert owned.poll() is not None
         deadline = time.monotonic() + 1
-        while Path(f"/proc/{child}/stat").exists() and time.monotonic() < deadline:
-            if Path(f"/proc/{child}/stat").read_text().split(") ", 1)[1][0] == "Z":
+        while True:
+            try:
+                state = Path(f"/proc/{child}/stat").read_text().split(") ", 1)[1][0]
+            except (FileNotFoundError, ProcessLookupError):
                 break
+            if state == "Z":
+                break
+            assert time.monotonic() < deadline, "owned child is still running"
             time.sleep(0.01)
-        if Path(f"/proc/{child}/stat").exists():
-            assert Path(f"/proc/{child}/stat").read_text().split(") ", 1)[1][0] == "Z"
         assert unrelated.poll() is None
     finally:
         if owned.poll() is None:
