@@ -1,36 +1,33 @@
 # SPDX-FileCopyrightText: 2026 Raytorin
 # SPDX-License-Identifier: Apache-2.0
-"""DeepSeek V4.1's fixed HF prompt contract and optional output-only parser.
+"""DeepSeek V4.1's chat template compatibility and optional output-only parser.
 
 The recipe is imported only when a DeepSeek response is generated. It never
 owns tokenization, request conversion, sampling, transport, or usage.
 """
 from __future__ import annotations
 
+from collections.abc import Collection
 from contextlib import aclosing
-from hashlib import sha256
+from functools import lru_cache
 import json
 from pathlib import Path
 import re
 import time
 import uuid
+import weakref
 
 from fastapi import HTTPException
 
 from .cpu_work import run_cpu
 from .generation_types import GenerationEvent, GenerationStream
 from .generation_metadata import GenerationOutput, log_completion, metadata_of, resolve_finish_reason
-from .prompt import build_usage, completion_reached_token_limit
-from .qwen import TemplateCapabilities, _metadata_locations, _read_json, _resolved_template
+from .prompt import RequestTokenizer, build_usage, completion_reached_token_limit
+from .qwen import (
+    TemplateCapabilities, _generation_suffix, _metadata_locations,
+    _read_json, _resolved_template, _template_environment, _thinking_prefix,
+)
 
-_TEMPLATE_EFFORTS = {
-    # DeepSeek-V4.1-Flash, revision 314113f.
-    'd959d804d5101b79a49b6ff1bf3c54cd5affa9a5a78c503d925f3090040b31c3':
-        frozenset({'low', 'medium', 'high', 'max'}),
-    # DeepSeek-V4.1-Flash-1017, revision 08c8657.
-    '95b7033a693b321ceaefb6f89ad07d1e0cf2b095305711f934a4ac649456739d':
-        frozenset({'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'}),
-}
 EOS = '<｜end▁of▁sentence｜>'
 _CALLS = re.compile(r'<｜DSML｜\s*(calls|tool_calls)>')
 _END_CALLS = re.compile(r'</｜DSML｜\s*(calls|tool_calls)>')
@@ -59,15 +56,119 @@ def is_deepseek_profile(model_path: Path, tokenizer=None) -> bool:
     return False
 
 
-def template_capabilities(model_path, tokenizer, *, tools=None):
+def template_capabilities(model_path, tokenizer, *, tools=None, effort_targets=()) -> TemplateCapabilities:
     source = _resolved_template(model_path, tokenizer, tools=tools)
-    digest = sha256(source.encode()).hexdigest() if isinstance(source, str) else ''
-    efforts = _TEMPLATE_EFFORTS.get(digest)
-    if efforts is None:
-        raise HTTPException(500, 'DeepSeek V4.1 requires the pinned upstream chat template')
-    return TemplateCapabilities(template=source, fingerprint=digest, thinking='switch',
-        reads_enable_thinking=True, efforts=efforts, has_think_tags=True,
-        thinking_tag='<think>', prefills_thinking=True)
+    if not source:
+        raise HTTPException(500, 'DeepSeek V4.1 chat template is missing')
+    targets = tuple(sorted(set(effort_targets)))
+    try:
+        tokenizer_ref = weakref.ref(tokenizer)
+        hash(tokenizer_ref)
+    except TypeError:
+        return _probe_deepseek_template(source, tokenizer, bool(tools), targets)
+    return _cached_template_probe(id(tokenizer), tokenizer_ref, source, bool(tools), targets)
+
+
+@lru_cache(maxsize=64)
+def _cached_template_probe(_tokenizer_id, tokenizer_ref, source, with_tools, effort_targets):
+    # Do not retain evicted model tokenizers or key by client tool definitions.
+    return _probe_deepseek_template(source, tokenizer_ref(), with_tools, effort_targets)
+
+
+def _probe_deepseek_template(source, tokenizer, with_tools, effort_targets) -> TemplateCapabilities:
+    arguments = {'count': 7, 'label': 'tool probe'}
+    tool = {'name': 'gateway_probe', 'description': 'Check tool history.',
+            'parameters': {'type': 'object', 'properties': {
+                'count': {'type': 'integer'}, 'label': {'type': 'string'}}}}
+    tools = [{'type': 'function', 'function': tool}] if with_tools else None
+    native_renderer = callable(getattr(tokenizer, 'apply_chat_template', None))
+    if not native_renderer:
+        template = _template_environment().from_string(source)
+
+    def render(messages, *, add_generation_prompt=True, **controls):
+        if native_renderer:
+            wrapped = RequestTokenizer(tokenizer, controls, strict=True, chat_template=source, tools=tools)
+            return wrapped.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=add_generation_prompt)
+        return template.render(messages=messages, tools=tools,
+                               add_generation_prompt=add_generation_prompt, **controls)
+
+    def thinking_state(messages, rendered, **controls):
+        try:
+            base = render(messages, add_generation_prompt=False, **controls)
+            suffix = _generation_suffix(rendered, base)
+        except Exception:
+            return None
+        state = _thinking_prefix(suffix)
+        if not suffix or (state and suffix.rfind('<think>') < suffix.rfind('<thinking>')):
+            return None
+        return state
+
+    user = {'role': 'user', 'content': 'Check the compatibility probe.'}
+    call = {'id': 'call_probe', 'type': 'function',
+            'function': {'name': tool['name'], 'arguments': arguments}}
+    result = 'gateway_probe_result'
+    history = [
+        user,
+        {'role': 'assistant', 'content': '', 'tool_calls': [call]},
+        {'role': 'tool', 'tool_call_id': call['id'], 'content': result},
+    ]
+    try:
+        first = render([user], enable_thinking=True)
+        first_disabled = render([user], enable_thinking=False)
+        replay = render(history, enable_thinking=True)
+        replay_disabled = render(history, enable_thinking=False)
+    except Exception:
+        raise HTTPException(500, 'DeepSeek V4.1 chat template could not render a conversation or DSML tool history') from None
+    for messages, enabled, disabled in (([user], first, first_disabled), (history, replay, replay_disabled)):
+        if (thinking_state(messages, enabled, enable_thinking=True) is not True
+                or thinking_state(messages, disabled, enable_thinking=False) is not False):
+            raise HTTPException(500, 'DeepSeek V4.1 chat template must support switching prefilled <think> reasoning')
+    if ((with_tools and tool['name'] not in first)
+            or not all(_preserves_probe_call(prompt, result, tool['name'], arguments)
+                       for prompt in (replay, replay_disabled))):
+        raise HTTPException(500, 'DeepSeek V4.1 chat template does not preserve DSML tool calls and results')
+
+    def probe_effort(messages, effort, **controls):
+        try:
+            options = {**controls, 'reasoning_effort': effort}
+            prompt = render(messages, **options)
+            return prompt, thinking_state(messages, prompt, **options)
+        except Exception:
+            return None, None
+
+    invalid, _ = probe_effort([user], '__gateway_unsupported_effort__', enable_thinking=True)
+    efforts = set()
+    for effort in dict.fromkeys(('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', *effort_targets)):
+        prompt, thinking = probe_effort([user], effort, enable_thinking=True)
+        if (thinking is True and prompt != invalid
+                and probe_effort(history, effort, enable_thinking=True)[1] is True):
+            efforts.add(effort)
+    none_disables = 'none' in efforts and all(
+        probe_effort(messages, 'none')[1] is False
+        and probe_effort(messages, 'none', enable_thinking=False)[1] is False
+        for messages in ([user], history))
+    return TemplateCapabilities(template=source, thinking='switch', reads_enable_thinking=True,
+                                efforts=frozenset(efforts), has_think_tags=True, thinking_tag='<think>',
+                                prefills_thinking=True, none_disables_thinking=none_disables)
+
+
+def _preserves_probe_call(prompt: str, result: str, name: str, arguments: dict) -> bool:
+    before_result, separator, _ = prompt.partition(result)
+    if not separator:
+        return False
+    openings = list(_CALLS.finditer(before_result))
+    if not openings:
+        return False
+    opening = openings[-1]
+    closing = _END_CALLS.search(before_result, opening.end())
+    if not closing:
+        return False
+    try:
+        replay_calls = _parse_dsml_calls(before_result[opening.start():closing.end()], {name})
+        return json.dumps(replay_calls, sort_keys=True) == json.dumps([(name, arguments)], sort_keys=True)
+    except HTTPException:
+        return False
 
 
 def validate_request(request):
@@ -116,6 +217,50 @@ def _json(text):
         return value
     except (ValueError, TypeError) as exc:
         _invalid(f'invalid JSON arguments ({exc})')
+
+
+def _parse_dsml_calls(block: str, tools: Collection[str]) -> list[tuple[str, dict]]:
+    if not tools:
+        _invalid('tool call is forbidden by tools/tool_choice')
+    opening = _CALLS.match(block)
+    closing = _END_CALLS.search(block)
+    if not opening or not closing or opening.group(1) != closing.group(1):
+        _invalid('malformed DSML calls block')
+    cursor = opening.end()
+    end = closing.start()
+    calls = []
+    while block[cursor:end].strip():
+        cursor += len(block[cursor:end]) - len(block[cursor:end].lstrip())
+        invoke = _INVOKE.match(block, cursor)
+        if not invoke or invoke.group(1) not in tools:
+            _invalid('unknown or undeclared tool')
+        name = invoke.group(1)
+        cursor = invoke.end()
+        arguments = {}
+        while True:
+            cursor += len(block[cursor:end]) - len(block[cursor:end].lstrip())
+            ending = _END_INVOKE.match(block, cursor)
+            if ending:
+                cursor = ending.end()
+                break
+            parameter = _PARAMETER.match(block, cursor)
+            if not parameter:
+                _invalid('malformed DSML parameter or invoke')
+            ending = _END_PARAMETER.search(block, parameter.end(), end)
+            if not ending:
+                _invalid('unterminated DSML parameter')
+            key, string = parameter.groups()
+            value = block[parameter.end():ending.start()]
+            if key in arguments or '｜DSML｜' in value:
+                _invalid('duplicate or nested DSML parameter')
+            arguments[key] = value if string == 'true' else _json(value)
+            if string == 'false' and isinstance(arguments[key], str):
+                _invalid('string parameters require string="true"')
+            cursor = ending.end()
+        calls.append((name, arguments))
+    if not calls:
+        _invalid('empty DSML calls block')
+    return calls
 
 
 class DeepSeekOutput:
@@ -183,43 +328,7 @@ class DeepSeekOutput:
         return self._chunks(self.processor.push(self.recipe.InferenceChunk.text(text))) if text else []
 
     def _validate_block(self, block):
-        if not self.tools:
-            _invalid('tool call is forbidden by tools/tool_choice')
-        opening = _CALLS.match(block)
-        closing = _END_CALLS.search(block)
-        if not opening or not closing or opening.group(1) != closing.group(1):
-            _invalid('malformed DSML calls block')
-        cursor = opening.end(); end = closing.start(); calls = []
-        while block[cursor:end].strip():
-            cursor += len(block[cursor:end]) - len(block[cursor:end].lstrip())
-            invoke = _INVOKE.match(block, cursor)
-            if not invoke or invoke.group(1) not in self.tools:
-                _invalid('unknown or undeclared tool')
-            name = invoke.group(1); cursor = invoke.end(); arguments = {}
-            while True:
-                cursor += len(block[cursor:end]) - len(block[cursor:end].lstrip())
-                ending = _END_INVOKE.match(block, cursor)
-                if ending:
-                    cursor = ending.end()
-                    break
-                parameter = _PARAMETER.match(block, cursor)
-                if not parameter:
-                    _invalid('malformed DSML parameter or invoke')
-                ending = _END_PARAMETER.search(block, parameter.end(), end)
-                if not ending:
-                    _invalid('unterminated DSML parameter')
-                key, string = parameter.groups()
-                value = block[parameter.end():ending.start()]
-                if key in arguments or '｜DSML｜' in value:
-                    _invalid('duplicate or nested DSML parameter')
-                arguments[key] = value if string == 'true' else _json(value)
-                if string == 'false' and isinstance(arguments[key], str):
-                    _invalid('string parameters require string="true"')
-                cursor = ending.end()
-            calls.append((name, arguments))
-        if not calls:
-            _invalid('empty DSML calls block')
-        self.expected.extend(calls)
+        self.expected.extend(_parse_dsml_calls(block, self.tools))
 
     def feed(self, text):
         if self.finished:

@@ -149,17 +149,18 @@ def load_reasoning_settings(
     effort_map = read_reasoning_effort_map(model_path)
     from .deepseek import is_deepseek_profile, template_capabilities
     deepseek_profile = is_deepseek_profile(model_path, tokenizer)
+    effort_targets = tuple(effort_map.values())
     if deepseek_profile:
         qwen_profile = False
-        capabilities = template_capabilities(model_path, tokenizer, tools=tools)
+        capabilities = template_capabilities(model_path, tokenizer, tools=tools, effort_targets=effort_targets)
     else:
         qwen_profile, capabilities = qwen_template_capabilities(
-            model_path, tokenizer, tools=tools, effort_targets=tuple(effort_map.values()))
+            model_path, tokenizer, tools=tools, effort_targets=effort_targets)
     native_effort = resolve_reasoning_effort(reasoning_effort, capabilities.efforts, effort_map)
-    # DeepSeek 1017 treats "none" as chat mode when the caller has not
-    # explicitly selected thinking. The renderer always supplies a boolean.
-    deepseek_no_effort = deepseek_profile and native_effort == "none"
-    if deepseek_no_effort and enable_thinking is None:
+    # The renderer always supplies a boolean, so apply the template's verified
+    # implicit off behavior before building the renderer options.
+    effort_disables_thinking = capabilities.none_disables_thinking and native_effort == "none"
+    if effort_disables_thinking and enable_thinking is None:
         enable_thinking = False
     config_path = model_path / "gateway.json"
     configured = _read_reasoning_settings(
@@ -185,7 +186,7 @@ def load_reasoning_settings(
         raise HTTPException(status_code=400, detail="The resolved fixed-thinking template cannot disable thinking")
     if preserve_thinking is not None and not capabilities.preserves_thinking:
         raise HTTPException(status_code=400, detail="preserve_thinking is not supported by the resolved chat template")
-    if reasoning_effort is not None and mode == "disabled" and not deepseek_no_effort:
+    if reasoning_effort is not None and mode == "disabled" and not effort_disables_thinking:
         raise HTTPException(status_code=400, detail="reasoning_effort requires thinking to be enabled")
 
     if thinking_token_budget is not None:

@@ -38,14 +38,18 @@ ARGUMENTS = {'s': 'hello "world"\nline', 'n': 12.5, 'b': True, 'a': [1, False], 
 
 class Tokenizer:
     def __init__(self, template_variant='v41-flash'):
-        self.chat_template = (FIXTURE / template_variant / 'chat_template.jinja').read_text()
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
+        self.env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
             extensions=['jinja2.ext.loopcontrols'])
-        env.filters['tojson'] = lambda value, **kwargs: json.dumps(value, ensure_ascii=False, **kwargs)
+        self.env.filters['tojson'] = lambda value, **kwargs: json.dumps(value, ensure_ascii=False, **kwargs)
         def fail(message):
             raise ValueError(message)
-        env.globals['raise_exception'] = fail
-        self.template = env.from_string(self.chat_template)
+        self.env.globals['raise_exception'] = fail
+        self.env.globals['bos_token'] = '<｜begin▁of▁sentence｜>'
+        self.set_template((FIXTURE / template_variant / 'chat_template.jinja').read_text())
+
+    def set_template(self, source):
+        self.chat_template = source
+        self.template = self.env.from_string(source)
 
     def apply_chat_template(self, messages, *, tokenize=False, add_generation_prompt=True, **kwargs):
         assert not tokenize
@@ -606,12 +610,34 @@ def test_external_metadata_selects_builtin_parser_and_direct_local_tokenizer(tmp
         assert registry.get_capabilities('alias') == frozenset({'chat'})
 
 
-def test_fixed_template_rejects_unverified_replacement(endpoint):
-    from fastapi import HTTPException
-    endpoint.tokenizer.chat_template += '\n'
-    with pytest.raises(HTTPException) as error:
-        load_reasoning_settings(endpoint.path, tokenizer=endpoint.tokenizer)
-    assert error.value.status_code == 500
+@pytest.mark.anyio
+async def test_compatible_deepseek_template_accepts_a_new_effort_via_model_config(endpoint):
+    source = endpoint.tokenizer.chat_template.replace('"low": 50', '"low": 50, "brief": 38')
+    source = ('{%- if bos_token != "<｜begin▁of▁sentence｜>" -%}'
+              '{{ raise_exception("Missing tokenizer BOS") }}{%- endif -%}' + source)
+    endpoint.tokenizer.set_template(source)
+    (endpoint.path / 'gateway.json').write_text(json.dumps({
+        'reasoning': {'mode': 'separate', 'effort_map': {'shortest': 'brief'}}}))
+
+    response = await post(body(reasoning_effort='shortest'))
+    assert response.status_code == 200, response.text
+    assert 'Reasoning Effort: 38 ' in endpoint.records[-1][0]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('old,new,detail', [
+    ('<think>', '<thinking>', 'prefilled <think>'),
+    ('"<think>" if thinking', '("<thinking>" if tools else "<think>") if thinking', 'prefilled <think>'),
+    ('set DSML = "｜DSML｜"', 'set DSML = "other"', 'DSML'),
+    ('fn.arguments if fn.arguments is mapping', '{} if fn.arguments is mapping', 'DSML'),
+    ('for k, v in args.items()', 'for k, v in (args.items() | list) * 2', 'DSML'),
+])
+async def test_deepseek_rejects_incompatible_template_before_inference(endpoint, old, new, detail):
+    endpoint.tokenizer.set_template(endpoint.tokenizer.chat_template.replace(old, new))
+    response = await post(body(tools=TOOLS))
+    assert response.status_code == 500, response.text
+    assert detail in response.json()['detail']
+    assert not endpoint.records
 
 
 @pytest.mark.anyio
