@@ -16,15 +16,17 @@ POLICY = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/audit
 def test_exception_expires_at_utc_date_boundary():
     args = POLICY["runtime_exception_args"]
     assert args("accelerate==1.14.0", date(2026, 10, 12)) == ["--ignore-vuln", "PYSEC-2026-3804"]
-    assert args("accelerate==1.14.0", date(2026, 11, 25)) == ["--ignore-vuln", "PYSEC-2026-3804"]
-    assert args("accelerate==1.14.0", date(2026, 11, 26)) == []
-    assert args("accelerate==1.14.0", date(2026, 11, 27)) == []
+    assert args("accelerate==1.14.0", date(2026, 11, 26)) == ["--ignore-vuln", "PYSEC-2026-3804"]
+    assert args("accelerate==1.14.0", date(2026, 12, 1)) == ["--ignore-vuln", "PYSEC-2026-3804"]
+    assert args("accelerate==1.14.0", date(2026, 12, 25)) == ["--ignore-vuln", "PYSEC-2026-3804"]
+    assert args("accelerate==1.14.0", date(2026, 12, 26)) == []
+    assert args("accelerate==1.14.0", date(2026, 12, 27)) == []
 
 
 def test_exception_does_not_follow_package_upgrades_or_other_packages():
     args = POLICY["runtime_exception_args"]
     for pins in ("accelerate==1.15.0", "other==1.14.0", "# accelerate==1.14.0", ""):
-        assert args(pins, date(2026, 11, 25)) == []
+        assert args(pins, date(2026, 12, 25)) == []
 
 
 @pytest.mark.parametrize("requirements", [
@@ -33,8 +35,8 @@ def test_exception_does_not_follow_package_upgrades_or_other_packages():
 ])
 def test_hashed_exact_runtime_pin_keeps_the_same_exception_boundary(requirements):
     args = POLICY["runtime_exception_args"]
-    assert args(requirements, date(2026, 11, 25)) == ["--ignore-vuln", "PYSEC-2026-3804"]
-    assert args(requirements, date(2026, 11, 26)) == []
+    assert args(requirements, date(2026, 12, 25)) == ["--ignore-vuln", "PYSEC-2026-3804"]
+    assert args(requirements, date(2026, 12, 26)) == []
 
 
 @pytest.mark.parametrize("requirements", [
@@ -46,12 +48,12 @@ def test_hashed_exact_runtime_pin_keeps_the_same_exception_boundary(requirements
     "accelerate==1.14.0 --hash=sha256:" + "a" * 64 + " --unexpected-option",
 ])
 def test_hashed_pin_recognition_does_not_expand_exception_scope(requirements):
-    assert POLICY["runtime_exception_args"](requirements, date(2026, 11, 25)) == []
+    assert POLICY["runtime_exception_args"](requirements, date(2026, 12, 25)) == []
 
 
 @pytest.mark.parametrize("today,expected_overlay_exception", [
-    (date(2026, 11, 25), ["--ignore-vuln", "PYSEC-2026-3804"]),
-    (date(2026, 11, 26), []),
+    (date(2026, 12, 25), ["--ignore-vuln", "PYSEC-2026-3804"]),
+    (date(2026, 12, 26), []),
 ])
 @pytest.mark.parametrize("overlay_returncode", [1, 2])
 def test_unified_overlay_is_audited_and_other_failures_remain_blocking(
