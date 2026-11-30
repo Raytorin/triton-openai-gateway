@@ -474,6 +474,12 @@ configuration error (500); an unsupported unmapped client value remains 400.
 Omitting effort keeps the template default. Mapped effort still requires
 thinking and cannot be combined with constrained JSON output.
 
+With the pinned DeepSeek-V4.1-Flash-1017 template (revision `08c8657`),
+`minimal` and `low` render effort 50, `medium`, `high` and `xhigh` render 75,
+and `max` renders 100. `none` turns thinking off unless
+`chat_template_kwargs.enable_thinking` explicitly enables it and server policy
+allows it. The earlier DeepSeek-V4.1-Flash template still renders `medium` as 62.
+
 Responses accepts `reasoning.effort` and applies the same model-specific policy
 as Chat's `reasoning_effort`. Chat sampling also accepts `top_k` (`-1` or a positive integer) and
 `presence_penalty` (from `-2` to `2`); these are passed to generation.

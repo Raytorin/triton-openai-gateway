@@ -23,7 +23,14 @@ from .generation_metadata import GenerationOutput, log_completion, metadata_of, 
 from .prompt import build_usage, completion_reached_token_limit
 from .qwen import TemplateCapabilities, _metadata_locations, _read_json, _resolved_template
 
-TEMPLATE_SHA256 = 'd959d804d5101b79a49b6ff1bf3c54cd5affa9a5a78c503d925f3090040b31c3'
+_TEMPLATE_EFFORTS = {
+    # DeepSeek-V4.1-Flash, revision 314113f.
+    'd959d804d5101b79a49b6ff1bf3c54cd5affa9a5a78c503d925f3090040b31c3':
+        frozenset({'low', 'medium', 'high', 'max'}),
+    # DeepSeek-V4.1-Flash-1017, revision 08c8657.
+    '95b7033a693b321ceaefb6f89ad07d1e0cf2b095305711f934a4ac649456739d':
+        frozenset({'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'}),
+}
 EOS = '<｜end▁of▁sentence｜>'
 _CALLS = re.compile(r'<｜DSML｜\s*(calls|tool_calls)>')
 _END_CALLS = re.compile(r'</｜DSML｜\s*(calls|tool_calls)>')
@@ -43,7 +50,7 @@ def is_deepseek_profile(model_path: Path, tokenizer=None) -> bool:
             return True
         model = _read_json(location / 'model.json').get('model')
         if isinstance(model, str):
-            if Path(model).name.lower() == 'deepseek-v4.1-flash':
+            if Path(model).name.lower() in {'deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017'}:
                 return True
             if Path(model).is_dir():
                 metadata = _read_json(Path(model) / 'config.json')
@@ -55,10 +62,11 @@ def is_deepseek_profile(model_path: Path, tokenizer=None) -> bool:
 def template_capabilities(model_path, tokenizer, *, tools=None):
     source = _resolved_template(model_path, tokenizer, tools=tools)
     digest = sha256(source.encode()).hexdigest() if isinstance(source, str) else ''
-    if digest != TEMPLATE_SHA256:
+    efforts = _TEMPLATE_EFFORTS.get(digest)
+    if efforts is None:
         raise HTTPException(500, 'DeepSeek V4.1 requires the pinned upstream chat template')
     return TemplateCapabilities(template=source, fingerprint=digest, thinking='switch',
-        reads_enable_thinking=True, efforts=frozenset({'low', 'medium', 'high', 'max'}), has_think_tags=True,
+        reads_enable_thinking=True, efforts=efforts, has_think_tags=True,
         thinking_tag='<think>', prefills_thinking=True)
 
 

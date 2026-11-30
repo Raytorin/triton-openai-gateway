@@ -173,7 +173,7 @@ def _render_case(tokenizer: Any, case: dict[str, Any], model_root: Path,
         native_effort = resolve_reasoning_effort(request.reasoning_effort, capabilities.efforts, effort_map)
         if controls.preserve_thinking is not None and not capabilities.preserves_thinking:
             raise ValueError('DeepSeek template does not support preserve_thinking')
-        if request.reasoning_effort is not None and not thinking:
+        if request.reasoning_effort is not None and not thinking and native_effort != 'none':
             raise ValueError('invalid DeepSeek reasoning_effort in token reference')
         if request.response_format is not None and request.response_format.type != 'text' and thinking:
             raise ValueError('structured output cannot enable thinking')

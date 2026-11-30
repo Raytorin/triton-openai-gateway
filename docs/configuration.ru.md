@@ -477,6 +477,12 @@ Qwen без такой карты получает собственный `xhigh
 Если effort не передан, действует default шаблона. Подстановка не отменяет
 требование включённого thinking и ограничение structured JSON output.
 
+В шаблоне DeepSeek-V4.1-Flash-1017 (ревизия `08c8657`) значения
+`minimal` и `low` дают уровень 50, `medium`, `high` и `xhigh` дают 75,
+а `max` даёт 100. Значение `none` отключает thinking, если он явно не
+включён через `chat_template_kwargs.enable_thinking` с учётом политики
+сервера. В прежнем шаблоне DeepSeek-V4.1-Flash значение `medium` даёт 62.
+
 Responses принимает `reasoning.effort`. Для него действуют те же настройки
 модели, что и для `reasoning_effort` в Chat.
 Для Chat также доступны sampling-параметры `top_k` (`-1` или положительное

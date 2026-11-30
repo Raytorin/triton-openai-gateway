@@ -156,6 +156,11 @@ def load_reasoning_settings(
         qwen_profile, capabilities = qwen_template_capabilities(
             model_path, tokenizer, tools=tools, effort_targets=tuple(effort_map.values()))
     native_effort = resolve_reasoning_effort(reasoning_effort, capabilities.efforts, effort_map)
+    # DeepSeek 1017 treats "none" as chat mode when the caller has not
+    # explicitly selected thinking. The renderer always supplies a boolean.
+    deepseek_no_effort = deepseek_profile and native_effort == "none"
+    if deepseek_no_effort and enable_thinking is None:
+        enable_thinking = False
     config_path = model_path / "gateway.json"
     configured = _read_reasoning_settings(
         str(config_path),
@@ -180,9 +185,8 @@ def load_reasoning_settings(
         raise HTTPException(status_code=400, detail="The resolved fixed-thinking template cannot disable thinking")
     if preserve_thinking is not None and not capabilities.preserves_thinking:
         raise HTTPException(status_code=400, detail="preserve_thinking is not supported by the resolved chat template")
-    if reasoning_effort is not None:
-        if mode == "disabled":
-            raise HTTPException(status_code=400, detail="reasoning_effort requires thinking to be enabled")
+    if reasoning_effort is not None and mode == "disabled" and not deepseek_no_effort:
+        raise HTTPException(status_code=400, detail="reasoning_effort requires thinking to be enabled")
 
     if thinking_token_budget is not None:
         if mode == "disabled":
