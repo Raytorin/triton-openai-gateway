@@ -28,7 +28,58 @@ def serve():
     from gateway.generation_types import GenerationResult, GenerationStream, GenerationEvent
 
     captured = []
+
+    async def streamed_tools(request):
+        from types import SimpleNamespace
+        from gateway.generation_metadata import GenerationOutput, decode_generation_metadata
+        from gateway.generation_types import generation_stream
+        from gateway.triton_client import _stream_tool_aware_output
+
+        class Tokenizer:
+            def __call__(self, text, **kwargs):
+                return SimpleNamespace(input_ids=text.split())
+
+        prompt = request.messages[-1].content
+        if prompt == "Unused tools":
+            fragments = [
+                "The answer begins while the model is still generating the remaining text. ",
+                "A declared function does not require the model to call it. ",
+                "The final sentence completes the answer.",
+            ]
+        elif prompt == "Tools XML":
+            fragments = [
+                '<tool_call><function=weather>',
+                '<parameter=city>Paris</parameter>', '</function></tool_call>',
+                '<tool_call><function=weather>',
+                '<parameter=city>London</parameter>', '</function></tool_call>',
+            ]
+        else:
+            fragments = [
+                '<tool_call>{"name":"weather","arguments":{"city":"Pa',
+                'ris"}}</tool_call>',
+                '<tool_call>{"name":"weather","arguments":{"city":"Lon',
+                'don"}}</tool_call>',
+            ]
+
+        async def source():
+            for fragment in fragments:
+                yield GenerationOutput(fragment)
+            metadata = decode_generation_metadata({
+                "version": 1, "finished": True, "prompt_tokens": 5,
+                "outputs": [{"index": 0, "finish_reason": "stop", "stop_reason": None,
+                             "completion_tokens": 17}],
+            })
+            yield GenerationOutput("", metadata)
+
+        events = _stream_tool_aware_output(
+            request, Tokenizer(), "fixture prompt", {"max_tokens": 128},
+            request.tools, None, None, source(),
+        )
+        return generation_stream(events, media_type="text/event-stream", headers={})
+
     async def generate(request, **kwargs):
+        if request.model == "tool-stream-fixture":
+            return await streamed_tools(request)
         if request.model in {"invalid-request-fixture", "media-limit-fixture"}:
             from fastapi import HTTPException
             if request.model == "media-limit-fixture":
@@ -306,6 +357,7 @@ def check_clients(url):
     captured = httpx.get(url+"/captured").json()
     assert [row["body"]["stream_options"]["include_usage"] for row in captured[usage_start:]] == [True, True, False, False]
     print("openai/litellm: Chat SSE include_usage forwarded and SDK usage recovered")
+    check_tool_stream_clients(url, client, litellm)
     reasoning = {"effort": "low"}
     response = client.responses.create(model="test", input="Hello", reasoning=reasoning, store=False)
     assert response.reasoning.effort == "low"
@@ -485,6 +537,103 @@ def check_clients(url):
         "sdk_incomplete_requires_terminal_event_handling": True,
         "litellm_incomplete_event_type": "response.completed", "context_overflow_sdk_cases": context_cases}))
     client.close()
+
+
+def check_tool_stream_clients(url, client, litellm):
+    """Consume real tool-parser output using the installed SDK event models."""
+    # The synthetic alias must advertise native streaming to the provider adapter.
+    # Otherwise LiteLLM can request a full JSON response and simulate its own SSE.
+    litellm.register_model({"openai/tool-stream-fixture": {
+        "litellm_provider": "openai", "mode": "chat", "supports_native_streaming": True,
+        "supports_function_calling": True,
+    }})
+    function = {"name": "weather", "parameters": {
+        "type": "object", "properties": {"city": {"type": "string"}}}}
+    chat_tool = {"type": "function", "function": function}
+    response_tool = {"type": "function", **function}
+
+    for sdk in ("openai", "litellm"):
+        for prompt in ("Unused tools", "Tools JSON", "Tools XML"):
+            options = {
+                "messages": [{"role": "user", "content": prompt}],
+                "tools": [chat_tool], "tool_choice": "auto", "stream": True,
+                "stream_options": {"include_usage": True},
+            }
+            if sdk == "openai":
+                stream = client.chat.completions.create(model="tool-stream-fixture", **options)
+            else:
+                stream = litellm.completion(model="openai/tool-stream-fixture",
+                    api_base=url+"/v1", api_key="fixture", drop_params=False, **options)
+            chunks = list(stream)
+            content = []
+            calls = {}
+            argument_fragments = 0
+            for chunk in chunks:
+                for choice in chunk.choices:
+                    if choice.delta.content:
+                        content.append(choice.delta.content)
+                    for call in choice.delta.tool_calls or []:
+                        assembled = calls.setdefault(call.index, {"id": "", "name": "", "arguments": ""})
+                        assembled["id"] += call.id or ""
+                        assembled["name"] += call.function.name or ""
+                        assembled["arguments"] += call.function.arguments or ""
+                        argument_fragments += bool(call.function.arguments)
+            if prompt == "Unused tools":
+                assert len(content) >= 2, (sdk, chunks)
+                assert "".join(content) == (
+                    "The answer begins while the model is still generating the remaining text. "
+                    "A declared function does not require the model to call it. "
+                    "The final sentence completes the answer."
+                )
+                assert calls == {}, (sdk, calls)
+                assert chunks[-2].choices[0].finish_reason == "stop"
+            else:
+                assert content == [], (sdk, content)
+                assert sorted(calls) == [0, 1], (sdk, calls)
+                assert argument_fragments >= 4, (sdk, prompt, chunks)
+                assert all(call["name"] == "weather" and call["id"].startswith("call_") for call in calls.values())
+                assert calls[0]["id"] != calls[1]["id"]
+                assert [json.loads(call["arguments"]) for call in calls.values()] == [
+                    {"city": "Paris"}, {"city": "London"}]
+                assert chunks[-2].choices[0].finish_reason == "tool_calls"
+            assert chunks[-1].usage.completion_tokens == 17, (sdk, chunks[-1])
+
+            response_options = {"input": prompt, "tools": [response_tool],
+                                "tool_choice": "auto", "stream": True, "store": False}
+            if sdk == "openai":
+                stream = client.responses.create(model="tool-stream-fixture", **response_options)
+            else:
+                stream = litellm.responses(model="openai/tool-stream-fixture",
+                    api_base=url+"/v1", api_key="fixture", **response_options)
+            events = list(stream)
+            assert events[-1].type == "response.completed", (sdk, events)
+            response = events[-1].response
+            assert response.usage.output_tokens == 17
+            if prompt == "Unused tools":
+                deltas = [event.delta for event in events if event.type == "response.output_text.delta"]
+                assert len(deltas) >= 2, (sdk, events)
+                assert "".join(deltas) == "".join(content)
+            else:
+                deltas = [event.delta for event in events
+                          if event.type == "response.function_call_arguments.delta"]
+                assert len(deltas) >= 4, (sdk, events)
+                assert [item.name for item in response.output] == ["weather", "weather"]
+                assert [json.loads(item.arguments) for item in response.output] == [
+                    {"city": "Paris"}, {"city": "London"}]
+                assert response.output[0].call_id != response.output[1].call_id
+
+    # SDK helpers accumulate the fragments into executable arguments as well.
+    with client.chat.completions.stream(model="tool-stream-fixture",
+        messages=[{"role": "user", "content": "Tools JSON"}], tools=[chat_tool]) as stream:
+        result = stream.get_final_completion()
+        assert [json.loads(call.function.arguments) for call in result.choices[0].message.tool_calls] == [
+            {"city": "Paris"}, {"city": "London"}]
+    with client.responses.stream(model="tool-stream-fixture", input="Tools JSON",
+                                 tools=[response_tool], store=False) as stream:
+        result = stream.get_final_response()
+        assert [json.loads(call.arguments) for call in result.output] == [
+            {"city": "Paris"}, {"city": "London"}]
+    print("openai/litellm: real parser text with unused tools, fragmented JSON/XML calls and SDK accumulation passed")
 
 
 if __name__ == "__main__":

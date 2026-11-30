@@ -250,7 +250,7 @@ def test_truncation_preserves_latest_tools_and_recalculates_media(tmp_path):
 
 
 @pytest.mark.parametrize("backend", ["python", "http", "vllm", "native_multimodal"])
-def test_buffered_mixed_text_tool_stream_can_be_replayed(backend):
+def test_mixed_text_tool_stream_can_be_replayed(backend):
     from types import SimpleNamespace
     from gateway import triton_client as tc
     from gateway.generation_types import generation_stream
@@ -270,20 +270,25 @@ def test_buffered_mixed_text_tool_stream_can_be_replayed(backend):
         infer_name = "call_triton_python_chat"
     elif backend == "http":
         source = tc.stream_tool_aware_response(*args, sampling, chat.tools)
-        infer_name = "call_triton"
+        infer_name = "stream_triton_http_text_deltas"
     elif backend == "vllm":
         source = tc.stream_tool_aware_multimodal_response(*args, sampling, [], chat.tools)
-        infer_name = "call_triton_multimodal"
+        infer_name = "stream_triton_text_deltas"
     else:
         source = tc.stream_tool_aware_native_multimodal_response(
             *args, sampling, MediaPayloads([], [], [], [], []), chat.tools)
-        infer_name = "call_triton_multimodal"
+        infer_name = "stream_triton_text_deltas"
     stream = generation_stream(source, media_type="text/event-stream", headers={})
     generated = ('I will check both cities. '
         '<tool_call>{"name":"weather","arguments":{"city":"Paris"}}</tool_call>'
         '<tool_call>{"name":"weather","arguments":{"city":"London"}}</tool_call>')
+    async def backend_deltas(*args, **kwargs):
+        for fragment in (generated[:65], generated[65:110], generated[110:]):
+            yield fragment
+
+    infer = AsyncMock(return_value=generated) if backend == "python" else backend_deltas
     client = TestClient(app)
-    with (patch.object(tc, infer_name, AsyncMock(return_value=generated)),
+    with (patch.object(tc, infer_name, infer),
           patch("gateway.responses.generation.generate", AsyncMock(return_value=stream))):
         first = client.post("/v1/responses", json=request.model_dump(exclude_none=True))
     assert first.status_code == 200
@@ -291,7 +296,7 @@ def test_buffered_mixed_text_tool_stream_can_be_replayed(backend):
     assert events[-1]["type"] == "response.completed"
     output = events[-1]["response"]["output"]
     assert [item["type"] for item in output] == ["message", "function_call", "function_call"]
-    assert output[0]["content"][0]["text"] == "I will check both cities."
+    assert output[0]["content"][0]["text"].rstrip() == "I will check both cities."
     added = [event["item"] for event in events if event["type"] == "response.output_item.added"]
     assert [item["id"] for item in added] == [item["id"] for item in output]
     history = [{"role": "user", "content": "Weather?"}, *output,

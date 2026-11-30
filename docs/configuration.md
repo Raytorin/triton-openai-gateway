@@ -679,6 +679,21 @@ examples.
 
 ### Chat streaming usage and errors
 
+With `stream=true`, declaring `tools` does not buffer the full response on the
+gRPC and HTTP generation streams. Text arrives in `delta.content` even when
+`tool_choice="auto"` does not select a function. Tool calls arrive in
+`delta.tool_calls`: the first delta carries `index`, `id`, `type`, and the
+complete function name. Append subsequent `function.arguments` fragments by
+`index`. JSON arguments stream as generated; XML parameters are converted using
+the function schema as each parameter completes. Execute calls after the stream
+finishes successfully. A token limit can leave arguments incomplete and returns
+`finish_reason="length"`.
+
+No additional request flag or model-name override is needed. The parser supports
+the existing JSON `<tool_call>` and function/parameter XML formats. Ambiguous bare
+JSON without tool markers is parsed at completion. The standard Python chat
+adapter uses unary `/infer`, so its SSE response is available after inference.
+
 For `stream=true`, set `stream_options.include_usage=true` to receive token
 usage in a separate final chunk with `choices: []`, before `[DONE]`. The ordinary
 chunks carry `usage: null`. Set it to `false` to omit usage. Without an explicit

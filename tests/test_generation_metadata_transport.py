@@ -203,7 +203,10 @@ async def test_tool_stream_retains_metadata_through_parser(reason, expected):
     raw = '<tool_call>{"name":"weather","arguments":{"city":"London"}}</tool_call>'
     generated = GenerationOutput(raw, decode_generation_metadata(envelope(7, reason)))
     tools = [{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}]
-    with patch.object(tc, "call_triton_multimodal", AsyncMock(return_value=generated)):
+    async def backend_deltas(*args, **kwargs):
+        yield generated
+
+    with patch.object(tc, "stream_triton_text_deltas", backend_deltas):
         events = [x async for x in tc.stream_tool_aware_multimodal_response(
             chat_request(), FakeTokenizer(), "prompt", {"max_tokens": 2}, [], tools)]
     last = parse_sse(events)[-1]
