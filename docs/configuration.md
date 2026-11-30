@@ -473,9 +473,10 @@ configuration error (500); an unsupported unmapped client value remains 400.
 Omitting effort keeps the template default. Mapped effort still requires
 thinking and cannot be combined with constrained JSON output.
 
-For DeepSeek V4.1, the gateway probes the template's thinking prefix and
-DSML tool call history. Compatible template revisions are picked up with the
-model's tokenizer. The offline token validator still checks artifact hashes
+The gateway identifies the DeepSeek V4.1 profile from the backend or model
+metadata. It probes the template's thinking prefix, and checks DSML only when
+the request uses tools or includes tool history. Compatible revisions are
+picked up with the model's tokenizer. The offline token validator still checks artifact hashes
 against the selected reference.
 
 With the official DeepSeek-V4.1-Flash-1017 template (revision `08c8657`),

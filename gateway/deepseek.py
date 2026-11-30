@@ -38,44 +38,49 @@ _END_PARAMETER = re.compile(r'</｜DSML｜\s*parameter>')
 _MARKERS = ('<｜DSML｜', '</｜DSML｜', EOS, '<think>', '</think>', '<｜', '</｜')
 
 
-def is_deepseek_profile(model_path: Path, tokenizer=None) -> bool:
+def _is_deepseek_metadata(config: dict) -> bool:
+    architectures = config.get('architectures')
+    return (config.get('model_type') in ('deepseek_v41', 'deepseek_v41_text')
+            or (isinstance(architectures, list) and 'DeepseekV41ForCausalLM' in architectures))
+
+
+def is_deepseek_profile(model_path: Path, tokenizer=None, *, backend: str | None = None) -> bool:
+    if backend == 'vllm_deepseek':
+        return True
     for location in _metadata_locations(model_path, tokenizer):
-        config = _read_json(location / 'config.json')
-        if config.get('model_type') in {'deepseek_v41', 'deepseek_v41_text'}:
-            return True
-        if 'DeepseekV41ForCausalLM' in (config.get('architectures') or []):
+        if _is_deepseek_metadata(_read_json(location / 'config.json')):
             return True
         model = _read_json(location / 'model.json').get('model')
-        if isinstance(model, str):
-            if Path(model).name.lower() in {'deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017'}:
+        if isinstance(model, str) and model:
+            checkpoint = Path(model)
+            if checkpoint.is_dir() and _is_deepseek_metadata(_read_json(checkpoint / 'config.json')):
                 return True
-            if Path(model).is_dir():
-                metadata = _read_json(Path(model) / 'config.json')
-                if metadata.get('model_type') == 'deepseek_v41':
-                    return True
     return False
 
 
-def template_capabilities(model_path, tokenizer, *, tools=None, effort_targets=()) -> TemplateCapabilities:
+def template_capabilities(model_path, tokenizer, *, tools=None, has_tool_history=False,
+                          effort_targets=()) -> TemplateCapabilities:
     source = _resolved_template(model_path, tokenizer, tools=tools)
     if not source:
         raise HTTPException(500, 'DeepSeek V4.1 chat template is missing')
     targets = tuple(sorted(set(effort_targets)))
+    with_tools = bool(tools)
+    check_dsml = with_tools or has_tool_history
     try:
         tokenizer_ref = weakref.ref(tokenizer)
         hash(tokenizer_ref)
     except TypeError:
-        return _probe_deepseek_template(source, tokenizer, bool(tools), targets)
-    return _cached_template_probe(id(tokenizer), tokenizer_ref, source, bool(tools), targets)
+        return _probe_deepseek_template(source, tokenizer, with_tools, check_dsml, targets)
+    return _cached_template_probe(id(tokenizer), tokenizer_ref, source, with_tools, check_dsml, targets)
 
 
 @lru_cache(maxsize=64)
-def _cached_template_probe(_tokenizer_id, tokenizer_ref, source, with_tools, effort_targets):
+def _cached_template_probe(_tokenizer_id, tokenizer_ref, source, with_tools, check_dsml, effort_targets):
     # Do not retain evicted model tokenizers or key by client tool definitions.
-    return _probe_deepseek_template(source, tokenizer_ref(), with_tools, effort_targets)
+    return _probe_deepseek_template(source, tokenizer_ref(), with_tools, check_dsml, effort_targets)
 
 
-def _probe_deepseek_template(source, tokenizer, with_tools, effort_targets) -> TemplateCapabilities:
+def _probe_deepseek_template(source, tokenizer, with_tools, check_dsml, effort_targets) -> TemplateCapabilities:
     arguments = {'count': 7, 'label': 'tool probe'}
     tool = {'name': 'gateway_probe', 'description': 'Check tool history.',
             'parameters': {'type': 'object', 'properties': {
@@ -112,22 +117,24 @@ def _probe_deepseek_template(source, tokenizer, with_tools, effort_targets) -> T
         user,
         {'role': 'assistant', 'content': '', 'tool_calls': [call]},
         {'role': 'tool', 'tool_call_id': call['id'], 'content': result},
-    ]
-    try:
-        first = render([user], enable_thinking=True)
-        first_disabled = render([user], enable_thinking=False)
-        replay = render(history, enable_thinking=True)
-        replay_disabled = render(history, enable_thinking=False)
-    except Exception:
-        raise HTTPException(500, 'DeepSeek V4.1 chat template could not render a conversation or DSML tool history') from None
-    for messages, enabled, disabled in (([user], first, first_disabled), (history, replay, replay_disabled)):
+    ] if check_dsml else None
+    conversations = ([user], history) if history is not None else ([user],)
+    for messages in conversations:
+        try:
+            enabled = render(messages, enable_thinking=True)
+            disabled = render(messages, enable_thinking=False)
+        except Exception:
+            scenario = 'DSML tool history' if messages is history else 'a conversation'
+            raise HTTPException(500, f'DeepSeek V4.1 chat template could not render {scenario}') from None
         if (thinking_state(messages, enabled, enable_thinking=True) is not True
                 or thinking_state(messages, disabled, enable_thinking=False) is not False):
             raise HTTPException(500, 'DeepSeek V4.1 chat template must support switching prefilled <think> reasoning')
-    if ((with_tools and tool['name'] not in first)
-            or not all(_preserves_probe_call(prompt, result, tool['name'], arguments)
-                       for prompt in (replay, replay_disabled))):
-        raise HTTPException(500, 'DeepSeek V4.1 chat template does not preserve DSML tool calls and results')
+        if messages is history:
+            if not all(_preserves_probe_call(prompt, result, tool['name'], arguments)
+                       for prompt in (enabled, disabled)):
+                raise HTTPException(500, 'DeepSeek V4.1 chat template does not preserve DSML tool calls and results')
+        elif with_tools and tool['name'] not in enabled:
+            raise HTTPException(500, 'DeepSeek V4.1 chat template does not render tool definitions')
 
     def probe_effort(messages, effort, **controls):
         try:
@@ -142,12 +149,12 @@ def _probe_deepseek_template(source, tokenizer, with_tools, effort_targets) -> T
     for effort in dict.fromkeys(('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', *effort_targets)):
         prompt, thinking = probe_effort([user], effort, enable_thinking=True)
         if (thinking is True and prompt != invalid
-                and probe_effort(history, effort, enable_thinking=True)[1] is True):
+                and (history is None or probe_effort(history, effort, enable_thinking=True)[1] is True)):
             efforts.add(effort)
     none_disables = 'none' in efforts and all(
         probe_effort(messages, 'none')[1] is False
         and probe_effort(messages, 'none', enable_thinking=False)[1] is False
-        for messages in ([user], history))
+        for messages in conversations)
     return TemplateCapabilities(template=source, thinking='switch', reads_enable_thinking=True,
                                 efforts=frozenset(efforts), has_think_tags=True, thinking_tag='<think>',
                                 prefills_thinking=True, none_disables_thinking=none_disables)

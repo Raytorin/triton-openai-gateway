@@ -131,11 +131,13 @@ def load_reasoning_settings(
     include_reasoning: bool | None = None,
     force_disable: bool = False,
     tokenizer: Any = None,
+    backend: str | None = None,
     enable_thinking: bool | None = None,
     preserve_thinking: bool | None = None,
     reasoning_effort: str | None = None,
     thinking_token_budget: int | None = None,
     tools: list[dict[str, Any]] | None = None,
+    has_tool_history: bool = False,
 ) -> ReasoningSettings:
     for name, value in (("enable_thinking", enable_thinking), ("preserve_thinking", preserve_thinking)):
         if value is not None and type(value) is not bool:
@@ -148,11 +150,12 @@ def load_reasoning_settings(
         raise HTTPException(400, "thinking_token_budget must be a nonnegative integer")
     effort_map = read_reasoning_effort_map(model_path)
     from .deepseek import is_deepseek_profile, template_capabilities
-    deepseek_profile = is_deepseek_profile(model_path, tokenizer)
+    deepseek_profile = is_deepseek_profile(model_path, tokenizer, backend=backend)
     effort_targets = tuple(effort_map.values())
     if deepseek_profile:
         qwen_profile = False
-        capabilities = template_capabilities(model_path, tokenizer, tools=tools, effort_targets=effort_targets)
+        capabilities = template_capabilities(model_path, tokenizer, tools=tools,
+            has_tool_history=has_tool_history, effort_targets=effort_targets)
     else:
         qwen_profile, capabilities = qwen_template_capabilities(
             model_path, tokenizer, tools=tools, effort_targets=effort_targets)

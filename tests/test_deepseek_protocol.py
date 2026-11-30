@@ -168,7 +168,7 @@ def completed_response(response, stream):
 
 
 def test_deepseek_max_effort_uses_exact_template_budget(endpoint):
-    settings = load_reasoning_settings(endpoint.path, tokenizer=endpoint.tokenizer,
+    settings = load_reasoning_settings(endpoint.path, tokenizer=endpoint.tokenizer, backend='vllm_deepseek',
         enable_thinking=True, reasoning_effort='max')
     prompt = endpoint.tokenizer.apply_chat_template([{'role': 'user', 'content': 'hello'}], **settings.template_kwargs)
     assert 'Reasoning Effort: 100 ' in prompt
@@ -517,7 +517,7 @@ async def test_unsupported_media_embedding_rejected_before_tokenizer(endpoint, r
 
 def test_recipe_adapter_is_independent_of_all_chunk_boundaries(endpoint):
     from gateway.deepseek import DeepSeekOutput
-    settings = load_reasoning_settings(endpoint.path, tokenizer=endpoint.tokenizer)
+    settings = load_reasoning_settings(endpoint.path, tokenizer=endpoint.tokenizer, backend='vllm_deepseek')
     raw = 'Inspect first.</think>Answer\n' + DSML
     for split in range(len(raw) + 1):
         parser = DeepSeekOutput('chatcmpl-fixed', 'deepseek', settings, TOOLS)
@@ -622,6 +622,77 @@ async def test_compatible_deepseek_template_accepts_a_new_effort_via_model_confi
     response = await post(body(reasoning_effort='shortest'))
     assert response.status_code == 200, response.text
     assert 'Reasoning Effort: 38 ' in endpoint.records[-1][0]
+
+
+@pytest.mark.parametrize('metadata', [
+    {'model_type': 'deepseek_v41_text'},
+    {'architectures': ['DeepseekV41ForCausalLM']},
+])
+def test_deepseek_profile_uses_checkpoint_metadata_instead_of_directory_name(tmp_path, metadata):
+    from gateway.deepseek import is_deepseek_profile
+
+    model_config = tmp_path / 'model.json'
+    checkpoint = tmp_path / 'DeepSeek-V4.1-Flash-1017'
+    checkpoint.mkdir()
+    model_config.write_text(json.dumps({'model': str(checkpoint)}))
+    assert not is_deepseek_profile(tmp_path)
+
+    checkpoint = checkpoint.rename(tmp_path / 'serving-checkpoint')
+    (checkpoint / 'config.json').write_text(json.dumps(metadata))
+    model_config.write_text(json.dumps({'model': str(checkpoint)}))
+    assert is_deepseek_profile(tmp_path)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('endpoint', ['v41-flash-1017'], indirect=True)
+async def test_deepseek_backend_selects_profile_without_checkpoint_metadata(endpoint):
+    (endpoint.path / 'model.json').write_text('{"model":"/fixed/serving-checkpoint","max_model_len":32768}')
+    response = await post(body(reasoning_effort='none'))
+    assert response.status_code == 200, response.text
+    assert response.json()['reasoning_status']['mode'] == 'disabled'
+    assert endpoint.records[-1][0].endswith('</think>')
+
+
+@pytest.mark.anyio
+async def test_text_only_deepseek_skips_dsml_even_after_a_failed_tool_probe(endpoint):
+    source = endpoint.tokenizer.chat_template.replace(
+        'fn.arguments if fn.arguments is mapping', '{} if fn.arguments is mapping')
+    endpoint.tokenizer.set_template(source)
+
+    response = await post(body(reasoning_effort='max'))
+    assert response.status_code == 200, response.text
+    assert 'Reasoning Effort: 100 ' in endpoint.records[-1][0]
+    response = await post(body(tools=TOOLS))
+    assert response.status_code == 500, response.text
+    assert 'DSML' in response.json()['detail']
+    response = await post(body(tools=TOOLS, tool_choice='none'))
+    assert response.status_code == 200, response.text
+    response = await post(body(messages=[
+        {'role': 'user', 'content': 'hello'},
+        {'role': 'assistant', 'content': 'Error fetching response:',
+         'tool_calls': [{'id': 'call_failed', 'type': 'function',
+                         'function': {'name': 'typed', 'arguments': '{}'}}]},
+    ]))
+    assert response.status_code == 200, response.text
+    assert endpoint.closed == 3
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('history_message', [
+    {'role': 'assistant', 'tool_calls': [
+        {'id': 'call_1', 'type': 'function', 'function': {'name': 'typed', 'arguments': '{}'}}]},
+    {'role': 'tool', 'tool_call_id': 'call_1', 'content': 'sunny'},
+])
+async def test_deepseek_checks_dsml_on_tool_history_without_tool_definitions(endpoint, history_message):
+    source = endpoint.tokenizer.chat_template.replace(
+        'fn.arguments if fn.arguments is mapping', '{} if fn.arguments is mapping')
+    endpoint.tokenizer.set_template(source)
+
+    assert (await post(body())).status_code == 200
+    response = await post(body(messages=[{'role': 'user', 'content': 'hello'}, history_message]))
+    assert response.status_code == 500, response.text
+    assert 'DSML' in response.json()['detail']
+    assert endpoint.closed == 1
 
 
 @pytest.mark.anyio
