@@ -17,16 +17,22 @@ import time
 import uuid
 import weakref
 
+from anyio.lowlevel import checkpoint
 from fastapi import HTTPException
+import rapidjson
 
+from .caller_stop import CallerStopFilter, resolve_caller_stop_finish
 from .cpu_work import run_cpu
 from .generation_types import GenerationEvent, GenerationStream
-from .generation_metadata import GenerationOutput, log_completion, metadata_of, resolve_finish_reason
+from .generation_metadata import (
+    GenerationMetadataError, GenerationOutput, log_completion, metadata_of,
+)
 from .prompt import RequestTokenizer, build_usage, completion_reached_token_limit
 from .qwen import (
     TemplateCapabilities, _generation_suffix, _metadata_locations,
     _read_json, _resolved_template, _template_environment, _thinking_prefix,
 )
+from .tool_parsers import UnsupportedJsonNumber, load_exact_json
 
 EOS = '<｜end▁of▁sentence｜>'
 _CALLS = re.compile(r'<｜DSML｜\s*(calls|tool_calls)>')
@@ -36,6 +42,8 @@ _END_INVOKE = re.compile(r'</｜DSML｜\s*invoke>')
 _PARAMETER = re.compile(r'<｜DSML｜\s*parameter name="([^"<>]+)" string="(true|false)">')
 _END_PARAMETER = re.compile(r'</｜DSML｜\s*parameter>')
 _MARKERS = ('<｜DSML｜', '</｜DSML｜', EOS, '<think>', '</think>', '<｜', '</｜')
+_JSON_STRING_SPECIAL = re.compile(r'["\\]')
+_JSON_OUTSIDE_SPECIAL = re.compile(r'["<]')
 
 
 def _is_deepseek_metadata(config: dict) -> bool:
@@ -173,7 +181,7 @@ def _preserves_probe_call(prompt: str, result: str, name: str, arguments: dict) 
         return False
     try:
         replay_calls = _parse_dsml_calls(before_result[opening.start():closing.end()], {name})
-        return json.dumps(replay_calls, sort_keys=True) == json.dumps([(name, arguments)], sort_keys=True)
+        return _json_arguments_key(replay_calls) == _json_arguments_key([(name, arguments)])
     except HTTPException:
         return False
 
@@ -209,21 +217,16 @@ def _invalid(message):
 
 
 def _json(text):
-    def reject_constant(value):
-        raise ValueError(f'Non-finite JSON value: {value}')
-    def unique(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError(f'Duplicate argument: {key}')
-            result[key] = value
-        return result
     try:
-        value = json.loads(text, parse_constant=reject_constant, object_pairs_hook=unique)
-        json.dumps(value, allow_nan=False)
-        return value
-    except (ValueError, TypeError) as exc:
-        _invalid(f'invalid JSON arguments ({exc})')
+        return load_exact_json(text)
+    except (ValueError, TypeError, UnsupportedJsonNumber, RecursionError):
+        _invalid('invalid JSON arguments')
+
+
+def _json_arguments_key(value):
+    # Python equality conflates JSON booleans and numbers. Compare the sorted
+    # JSON values so types and decimal precision remain part of the contract.
+    return rapidjson.dumps(value, sort_keys=True, number_mode=rapidjson.NM_DECIMAL, allow_nan=False)
 
 
 def _parse_dsml_calls(block: str, tools: Collection[str]) -> list[tuple[str, dict]]:
@@ -402,7 +405,7 @@ class DeepSeekOutput:
             _invalid('parser did not preserve complete tool calls')
         for call, (name, arguments) in zip(calls, self.expected):
             actual = _json(call['function']['arguments'])
-            if call['function']['name'] != name or json.dumps(actual, sort_keys=True) != json.dumps(arguments, sort_keys=True):
+            if call['function']['name'] != name or _json_arguments_key(actual) != _json_arguments_key(arguments):
                 _invalid('parser changed tool name or typed arguments')
         if self.required and not calls and not length:
             _invalid('required tool call is missing')
@@ -421,51 +424,87 @@ class DeepSeekJsonOutput:
     completion may contain a truncated document. Only EOS outside strings is a
     service marker. In particular, no JSON text is sent through the DSML parser.
     """
-    def __init__(self, *, require_object=False):
+    def __init__(self, *, require_object=False, stop=None):
         self.require_object = require_object
         self.raw = self.content = self.reasoning = self.pending = ""
-        self.stopped = self.finished = self.in_string = self.escaped = False
+        self.stopped = self.caller_stopped = self.finished = self.in_string = self.escaped = False
+        self.caller_stop = CallerStopFilter(stop) if stop else None
+        self.position = 0
+        self.invalid_at = None
 
     def start(self):
         return [{"role": "assistant"}]
 
-    def feed(self, text):
-        if self.finished:
-            return []
-        self.raw += text
+    def _scan_protocol(self, text):
+        """Separate EOS from JSON data, retaining unfinished markers across frames."""
         data = self.pending + text
         self.pending = ""
-        visible = []
         index = 0
         while index < len(data):
-            char = data[index]
-            if not self.in_string and char == "<":
-                suffix = data[index:]
-                if EOS.startswith(suffix) and suffix != EOS:
-                    self.pending = suffix
+            if self.in_string and self.escaped:
+                self.escaped = False
+                index += 1
+                continue
+            pattern = _JSON_STRING_SPECIAL if self.in_string else _JSON_OUTSIDE_SPECIAL
+            match = pattern.search(data, index)
+            if match is None:
+                index = len(data)
+                break
+            index = match.start()
+            char = match.group()
+            if char == '<':
+                if data.startswith(EOS, index):
+                    return data[:index], True
+                if len(data) - index < len(EOS) and EOS.startswith(data[index:]):
+                    self.pending = data[index:]
                     break
-                if suffix.startswith(EOS):
-                    self.stopped = self.finished = True
-                    break
-                _invalid("unexpected service marker outside structured JSON")
-            visible.append(char)
+                if self.invalid_at is None:
+                    # An explicit caller stop can consume these characters.
+                    self.invalid_at = self.position + index
             if self.in_string:
-                if self.escaped:
-                    self.escaped = False
-                elif char == "\\":
+                if char == "\\":
                     self.escaped = True
                 elif char == '"':
                     self.in_string = False
             elif char == '"':
                 self.in_string = True
             index += 1
-        delta = "".join(visible)
+        self.position += index
+        return data[:index], False
+
+    def _append(self, delta):
+        if self.invalid_at is not None and len(self.content) + len(delta) > self.invalid_at:
+            _invalid('unexpected service marker outside structured JSON')
         self.content += delta
         return [{"content": delta}] if delta else []
 
-    def finish(self, *, length=False, authoritative=False):
+    def feed(self, text):
+        if self.finished:
+            return []
+        self.raw += text
+        delta, eos = self._scan_protocol(text)
+        if self.caller_stop is not None:
+            delta, self.caller_stopped = self.caller_stop.feed(delta, final=eos)
+        self.stopped = eos and not self.caller_stopped
+        self.finished = self.stopped or self.caller_stopped
+        if self.finished:
+            self.pending = ""
+        return self._append(delta)
+
+    def finish(self, *, length=False, authoritative=False, interrupted=False):
         length = length and (authoritative or not self.stopped)
-        if not length:
+        events = []
+        if not self.finished:
+            tail = self.pending
+            if self.caller_stop is not None:
+                tail, self.caller_stopped = self.caller_stop.feed(tail, final=True)
+            if self.pending and not (length or interrupted or self.caller_stopped):
+                _invalid("invalid or incomplete structured JSON")
+            self.pending = ""
+            events.extend(self._append(tail))
+        if self.caller_stopped:
+            return events, "stop"
+        if not length and not interrupted:
             def reject_constant(_value):
                 raise ValueError("non-finite JSON")
             def unique(pairs):
@@ -476,16 +515,14 @@ class DeepSeekJsonOutput:
                     result[key] = value
                 return result
             try:
-                if self.pending:
-                    raise ValueError("incomplete EOS marker")
-                value = json.loads(self.content, parse_constant=reject_constant,
+                # Validate syntax and shape without converting numeric lexemes.
+                value = json.loads(self.content, parse_float=str, parse_int=str, parse_constant=reject_constant,
                                    object_pairs_hook=unique)
-                json.dumps(value, allow_nan=False)
             except (ValueError, TypeError, RecursionError):
                 _invalid("invalid or incomplete structured JSON")
             if self.require_object and not isinstance(value, dict):
                 _invalid("json_object output must be an object")
-        return [], "length" if length else "stop"
+        return events, "length" if length else "stop"
 
     def close(self):
         pass
@@ -497,10 +534,23 @@ async def generate(request, tokenizer, prompt, sampling, settings, tools, *, hea
 
     async def events():
         structured = request.response_format is not None and request.response_format.type in {"json_object", "json_schema"}
-        parser = (DeepSeekJsonOutput(require_object=request.response_format.type == "json_object")
+        parser = (DeepSeekJsonOutput(require_object=request.response_format.type == "json_object", stop=request.stop)
                   if structured else DeepSeekOutput(response_id, request.model, settings, tools, request.tool_choice))
         def event(delta, **kwargs):
             return GenerationEvent(response_id, created, request.model, delta, **kwargs)
+
+        tool_deltas = []
+
+        def visible_events(deltas):
+            for delta in deltas:
+                if 'tool_calls' in delta:
+                    # A final parser check or a later transport failure can
+                    # invalidate the function while text is already visible.
+                    tool_deltas.append({'tool_calls': delta['tool_calls']})
+                    delta = {key: value for key, value in delta.items() if key != 'tool_calls'}
+                if delta:
+                    yield event(delta)
+
         try:
             for delta in parser.start():
                 yield event(delta)
@@ -508,27 +558,38 @@ async def generate(request, tokenizer, prompt, sampling, settings, tools, *, hea
             async with aclosing(tc.stream_triton_text_deltas(request.model, prompt, sampling,
                     **({'media': media} if media is not None else {}))) as source:
                 async for text in source:
+                    if metadata is not None and metadata.finished and text:
+                        raise GenerationMetadataError('Triton continued text after terminal metadata')
                     metadata = metadata_of(text) or metadata
                     # EOS may finish the recipe before the engine sends its
                     # final token counts. Drain metadata without parsing tails.
                     if not parser.finished:
-                        for delta in parser.feed(text):
-                            yield event(delta)
-                    if metadata is not None and metadata.finished:
-                        break
+                        for visible in visible_events(parser.feed(text)):
+                            yield visible
                     if parser.finished and metadata is None:
                         break
+                    if parser.finished or metadata is not None and metadata.finished:
+                        await checkpoint()
             raw = GenerationOutput(parser.raw, metadata)
             usage = await run_cpu(build_usage, tokenizer, prompt, raw, reasoning_text=parser.reasoning)
             log_completion(request.model, raw, metadata)
-            finish_reason = resolve_finish_reason(metadata,
+            finish_reason = resolve_caller_stop_finish(metadata,
                 token_limit_reached=completion_reached_token_limit(usage, sampling) and not parser.stopped,
-                stopped_locally=parser.stopped and metadata is None)
+                caller_stopped=structured and parser.caller_stopped,
+                stopped_locally=metadata is None and parser.stopped)
             counted_reasoning = parser.reasoning
-            deltas, reason = parser.finish(length=finish_reason == 'length', authoritative=metadata is not None)
+            finish_options = {'length': finish_reason == 'length', 'authoritative': metadata is not None}
+            if structured:
+                stops = [request.stop] if isinstance(request.stop, str) else request.stop or []
+                finish_options['interrupted'] = (not parser.stopped and finish_reason == 'stop'
+                    and metadata is not None and isinstance(metadata.stop_reason, str)
+                    and metadata.stop_reason in stops)
+            deltas, reason = parser.finish(**finish_options)
             if parser.reasoning != counted_reasoning:
                 usage = await run_cpu(build_usage, tokenizer, prompt, raw, reasoning_text=parser.reasoning)
-            for delta in deltas:
+            for visible in visible_events(deltas):
+                yield visible
+            for delta in tool_deltas:
                 yield event(delta)
             yield event({}, finish_reason=reason, usage=usage)
         finally:

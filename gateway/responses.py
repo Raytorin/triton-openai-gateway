@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Response, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool, field_validator
 
 from . import generation
 from .generation_telemetry import get_generation_telemetry
@@ -33,9 +33,9 @@ class ResponsesRequest(BaseModel):
     instructions: str | None = None
     max_output_tokens: int | None = Field(default=None, strict=True, gt=0)
     thinking_token_budget: int | None = Field(default=None, ge=0, strict=True)
-    temperature: float | None = 0.2
-    top_p: float | None = None
-    stream: bool = False
+    temperature: float | None = Field(default=0.2, ge=0, le=2, allow_inf_nan=False)
+    top_p: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    stream: StrictBool | None = False
     store: bool | None = False
     background: bool | None = False
     previous_response_id: str | None = None
@@ -43,13 +43,18 @@ class ResponsesRequest(BaseModel):
     truncation: Literal["disabled", "auto"] | None = "disabled"
     tools: list[dict[str, Any]] | None = None
     tool_choice: Any | None = None
-    parallel_tool_calls: bool | None = None
+    parallel_tool_calls: StrictBool | None = None
     text: dict[str, Any] | None = None
     reasoning: ResponsesReasoning | None = None
     metadata: dict[str, str] | None = None
     lora_name: str | None = None
 
     model_config = {"extra": "forbid"}
+
+    @field_validator("stream", mode="before")
+    @classmethod
+    def normalize_nullable_stream(cls, value):
+        return False if value is None else value
 
 
 def reject(message: str) -> None:
@@ -104,7 +109,7 @@ def input_messages(request: ResponsesRequest) -> list[ChatMessage]:
             pending.remove(call_id)
             messages.append(ChatMessage(role="tool", content=item["output"], tool_call_id=call_id))
         elif kind == "message":
-            only_keys(item, {"type", "id", "role", "content", "status"}, kind)
+            only_keys(item, {"type", "id", "role", "content", "status", "phase"}, kind)
             if pending:
                 reject("Function calls must have outputs before the next message")
             role = item.get("role")
@@ -124,6 +129,13 @@ def input_messages(request: ResponsesRequest) -> list[ChatMessage]:
                         if not isinstance(part.get("text"), str):
                             reject("Text content must be a string")
                         parts.append({"type": "text", "text": part["text"]})
+                    elif ptype == "refusal":
+                        only_keys(part, {"type", "refusal"}, ptype)
+                        if role != "assistant":
+                            reject("refusal is supported in assistant messages only")
+                        if not isinstance(part.get("refusal"), str):
+                            reject("Refusal content must be a string")
+                        parts.append({"type": "refusal", "refusal": part["refusal"]})
                     elif ptype == "input_image":
                         only_keys(part, {"type", "image_url", "detail"}, ptype)
                         url = required_string(part, "image_url")
@@ -140,7 +152,10 @@ def input_messages(request: ResponsesRequest) -> list[ChatMessage]:
                 content = parts
             elif not isinstance(content, str):
                 reject("Message content must be a string or list of content parts")
-            messages.append(ChatMessage(role="system" if role == "developer" else role, content=content))
+            if "phase" in item and role != "assistant":
+                reject("Only assistant messages support phase")
+            phase = {"phase": item["phase"]} if "phase" in item else {}
+            messages.append(ChatMessage(role="system" if role == "developer" else role, content=content, **phase))
         else:
             reject(f"Unsupported Responses input item: {kind}")
     if pending:
@@ -150,16 +165,25 @@ def input_messages(request: ResponsesRequest) -> list[ChatMessage]:
     return messages
 
 
+def normalized_function_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Report the actual best-effort fallback without modifying caller data.
+
+    Strict generation is unavailable. Explicit strict=true is kept here so
+    request validation rejects it; omitted/null strict becomes explicit false
+    both in the model request and in every serialized response snapshot.
+    """
+    return [{**tool, "strict": False} if tool.get("strict") is None else dict(tool)
+            for tool in tools or []]
+
+
 def to_chat(request: ResponsesRequest) -> ChatCompletionRequest:
     for name in ("store", "background", "previous_response_id", "conversation"):
         value = getattr(request, name)
         if (value is True if name in {"store", "background"} else value is not None):
             reject(f"{name} is unavailable: Responses currently supports stateless generation only; send history in input and use store=false")
-    if request.parallel_tool_calls is False:
-        reject("parallel_tool_calls=false is not supported by the current backend")
     tools = []
     tool_names: set[str] = set()
-    for tool in request.tools or []:
+    for tool in normalized_function_tools(request.tools):
         only_keys(tool, {"type", "name", "description", "parameters", "strict"}, "tool parameter")
         if tool.get("type") != "function":
             reject("Only client-executed function tools are supported")
@@ -206,7 +230,8 @@ def to_chat(request: ResponsesRequest) -> ChatCompletionRequest:
         max_completion_tokens=request.max_output_tokens, thinking_token_budget=request.thinking_token_budget,
         temperature=request.temperature,
         top_p=request.top_p, stream=request.stream, tools=tools or None,
-        tool_choice=choice, response_format=response_format, lora_name=request.lora_name,
+        tool_choice=choice, parallel_tool_calls=request.parallel_tool_calls,
+        response_format=response_format, lora_name=request.lora_name,
         reasoning_effort=request.reasoning.effort if request.reasoning is not None else None,
         include_reasoning=False)
 
@@ -234,8 +259,8 @@ def response_object(request: ResponsesRequest, *, response_id: str, created: int
         "incomplete_details": {"reason": "max_output_tokens"} if status == "incomplete" else None,
         "model": request.model, "output": output, "usage": usage_object(usage) if usage is not None else None,
         "instructions": request.instructions, "max_output_tokens": int(effective_limit) if effective_limit else request.max_output_tokens,
-        "temperature": request.temperature, "top_p": request.top_p, "tools": request.tools or [],
-        "tool_choice": request.tool_choice or "auto", "parallel_tool_calls": True,
+        "temperature": request.temperature, "top_p": request.top_p, "tools": normalized_function_tools(request.tools),
+        "tool_choice": request.tool_choice or "auto", "parallel_tool_calls": request.parallel_tool_calls is not False,
         "text": request.text or {"format": {"type": "text"}}, "reasoning": {"effort": effort, "summary": None},
         "truncation": request.truncation or "disabled", "metadata": request.metadata or {},
         "store": False, "background": False, "previous_response_id": None}

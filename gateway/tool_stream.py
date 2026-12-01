@@ -7,11 +7,21 @@ from dataclasses import dataclass
 import json
 import uuid
 
+from fastapi import HTTPException
+
 from .tool_parsers import (
     _convert_parameter_value,
-    _openai_tool_call_from_mapping,
+    ANY_TOOL_OPEN_OR_JSON,
+    JSON_BOUNDARY_DECODER,
+    InvalidJsonToolCall,
+    ToolMarkupScanner,
+    UnsupportedJsonNumber,
     _tool_parameter_schemas,
+    encode_exact_value,
     extract_tool_calls,
+    load_exact_json,
+    parse_wrapped_json_call,
+    unwrap_qwen_parameter,
 )
 
 
@@ -105,8 +115,7 @@ class _JsonTools:
                 raise ValueError("Tool function name changed after it was parsed")
             call.name = value
         if path in self.calls:
-            value = json.loads(self.text[self.starts[path]:end])
-            parsed = _openai_tool_call_from_mapping(value)
+            parsed = parse_wrapped_json_call(self.text[self.starts[path]:end])
             if parsed is None:
                 raise ValueError("JSON object is not a tool call")
             call = self.calls[path]
@@ -162,7 +171,7 @@ class _JsonTools:
                 if char not in " \t\r\n,]}":
                     self.cursor += 1
                     continue
-                json.loads(text[self.primitive_start:self.cursor])
+                JSON_BOUNDARY_DECODER.decode(text[self.primitive_start:self.cursor])
                 start = self.primitive_start
                 self.primitive_start = None
                 self._complete(self.primitive_path, start, self.cursor)
@@ -213,7 +222,7 @@ class _JsonTools:
             else:
                 raise ValueError("Invalid tool JSON value")
         if self.end is not None:
-            json.loads(text[:self.end])
+            JSON_BOUNDARY_DECODER.decode(text[:self.end])
             if not self.calls:
                 raise ValueError("Tool call array cannot be empty")
         for path, argument in self.argument_ranges.items():
@@ -231,8 +240,8 @@ class _JsonTools:
             if call.arguments == expected:
                 continue
             try:
-                same_value = json.loads(call.arguments) == json.loads(expected)
-            except (ValueError, TypeError):
+                same_value = load_exact_json(call.arguments) == load_exact_json(expected)
+            except (ValueError, TypeError, UnsupportedJsonNumber):
                 same_value = False
             if not same_value:
                 if call.index is not None:
@@ -282,7 +291,7 @@ class _XmlTools:
         self.cursor = 0
         self.calls: list[_Call] = []
         self.active: _Call | None = None
-        self.parameters = 0
+        self.parameters: set[str] = set()
         self.parameter: str | None = None
         self.value_start = 0
         self.end = None
@@ -293,14 +302,16 @@ class _XmlTools:
                 end = text.find("</parameter>", self.cursor)
                 if end < 0:
                     return None
-                value = text[self.value_start:end].strip("\r\n")
+                value = unwrap_qwen_parameter(text[self.value_start:end])
+                if self.parameter in self.parameters:
+                    raise HTTPException(502, "Model output contained duplicate Qwen function parameters")
                 schema = self.schemas.get(self.active.name, {}).get(self.parameter)
                 value = _convert_parameter_value(value, schema)
                 separator = "," if self.parameters else ""
                 name = json.dumps(self.parameter, ensure_ascii=False)
-                encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+                encoded = encode_exact_value(value)
                 self.active.arguments += separator + name + ":" + encoded
-                self.parameters += 1
+                self.parameters.add(self.parameter)
                 self.parameter = None
                 self.cursor = end + len("</parameter>")
                 continue
@@ -324,7 +335,7 @@ class _XmlTools:
                     raise ValueError("Invalid tool function name")
                 self.active = _Call(name=name, arguments="{")
                 self.calls.append(self.active)
-                self.parameters = 0
+                self.parameters.clear()
                 self.cursor = end + 1
                 continue
             if tail.startswith("</function>"):
@@ -338,13 +349,13 @@ class _XmlTools:
             if "</function>".startswith(tail) or _PARAMETER.startswith(tail):
                 return None
             if not tail.startswith(_PARAMETER):
-                raise ValueError("Expected tool parameter or function ending")
+                raise HTTPException(502, "Model output contained invalid Qwen function parameter framing")
             end = text.find(">", self.cursor + len(_PARAMETER))
             if end < 0:
                 return None
             self.parameter = text[self.cursor + len(_PARAMETER):end].strip()
             if not self.parameter:
-                raise ValueError("Invalid tool parameter name")
+                raise HTTPException(502, "Model output contained invalid Qwen function parameter framing")
             self.cursor = self.value_start = end + 1
         return None
 
@@ -365,12 +376,17 @@ class StreamingToolParser:
         self._invalid = False
         self._bare = False
         self._started = False
+        self._markup = ToolMarkupScanner()
         self._finished = False
         self._calls: list[_Call] = []
 
     @property
     def has_tool_calls(self):
         return bool(self._calls)
+
+    @property
+    def has_incomplete_call(self):
+        return self._committed()
 
     @property
     def calls(self):
@@ -463,6 +479,8 @@ class StreamingToolParser:
                 try:
                     if self._block is not None and not self._invalid:
                         end = self._block.advance(body)
+                except (InvalidJsonToolCall, UnsupportedJsonNumber) as exc:
+                    raise HTTPException(502, "Model output contained invalid function-tool JSON") from exc
                 except (ValueError, TypeError) as exc:
                     if self._committed():
                         raise ValueError("Malformed streamed tool call") from exc
@@ -508,20 +526,6 @@ class StreamingToolParser:
                 self._invalid = False
                 self._wrapped = True
                 continue
-            marker_positions = [
-                self._pending.find(marker)
-                for marker in (_OPEN, _FUNCTION)
-                if marker in self._pending
-            ]
-            index = min(marker_positions, default=-1)
-            if index >= 0:
-                if index:
-                    events.append({"content": self._pending[:index]})
-                    self._pending = self._pending[index:]
-                self._wrapped = self._pending.startswith(_OPEN)
-                if not self._wrapped:
-                    self._block = _XmlTools(self._schemas, wrapped=False)
-                continue
             holdback = 0
             if not final:
                 for marker in (_OPEN, _FUNCTION):
@@ -529,6 +533,15 @@ class StreamingToolParser:
                         if self._pending.endswith(marker[:length]):
                             holdback = max(holdback, length)
             safe = len(self._pending) - holdback
+            if match := self._markup.search(self._pending[:safe], ANY_TOOL_OPEN_OR_JSON):
+                index = match.start()
+                if index:
+                    events.append({"content": self._pending[:index]})
+                    self._pending = self._pending[index:]
+                self._wrapped = self._pending.startswith(_OPEN)
+                if not self._wrapped:
+                    self._block = _XmlTools(self._schemas, wrapped=False)
+                continue
             if safe:
                 events.append({"content": self._pending[:safe]})
                 self._pending = self._pending[safe:]

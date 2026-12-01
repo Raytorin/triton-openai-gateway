@@ -49,6 +49,7 @@ from .schemas import (
     HybridEmbeddingsRequest,
     RerankRequest,
 )
+from .openai_contract import validate_chat_parameters
 from .settings import EMBEDDING_MAX_CONCURRENCY, TOKENIZER_PRELOAD, logger
 from .triton_client import call_triton_embeddings, call_triton_hybrid_embeddings, call_triton_rerank, close_grpc_client, close_http_client, is_triton_ready, list_ready_triton_models
 from .tracing import shutdown_tracing
@@ -423,6 +424,7 @@ async def rerank(request: RerankRequest):
 
 @app.post("/v1/chat/completions")
 async def create_chat_completion(request: ChatCompletionRequest, response: Response = None, http_request: Request = None):
+    validate_chat_parameters(request)
     set_request_model(request.model)
     result = await until_disconnected(generate(request), http_request)
     if isinstance(result, GenerationStream):

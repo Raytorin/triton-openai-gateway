@@ -37,6 +37,8 @@ ARGUMENTS = {'s': 'hello "world"\nline', 'n': 12.5, 'b': True, 'a': [1, False], 
 
 
 class Tokenizer:
+    supports_exact_jinja_rendering = True
+
     def __init__(self, template_variant='v41-flash'):
         self.env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
             extensions=['jinja2.ext.loopcontrols'])
@@ -669,17 +671,18 @@ async def test_text_only_deepseek_skips_dsml_even_after_a_failed_tool_probe(endp
     assert response.status_code == 200, response.text
     response = await post(body(messages=[
         {'role': 'user', 'content': 'hello'},
-        {'role': 'assistant', 'content': 'Error fetching response:',
-         'tool_calls': [{'id': 'call_failed', 'type': 'function',
-                         'function': {'name': 'typed', 'arguments': '{}'}}]},
+        {'role': 'assistant', 'content': 'Error fetching response: example text.'},
     ]))
     assert response.status_code == 200, response.text
+    assert 'Error fetching response: example text.' in endpoint.records[-1][0]
     assert endpoint.closed == 3
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize('history_message', [
     {'role': 'assistant', 'tool_calls': [
+        {'id': 'call_1', 'type': 'function', 'function': {'name': 'typed', 'arguments': '{}'}}]},
+    {'role': 'assistant', 'content': 'Error fetching response: example text.', 'tool_calls': [
         {'id': 'call_1', 'type': 'function', 'function': {'name': 'typed', 'arguments': '{}'}}]},
     {'role': 'tool', 'tool_call_id': 'call_1', 'content': 'sunny'},
 ])
@@ -736,8 +739,44 @@ async def test_explicit_eos_takes_priority_over_estimated_length(endpoint):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize('endpoint', TEMPLATE_VARIANTS, indirect=True)
+@pytest.mark.parametrize('stream', [False, True])
+async def test_tool_numeric_arguments_preserve_their_exact_values(endpoint, stream):
+    from decimal import Decimal
+
+    endpoint.output = DSML.replace('12.5', '1e999').replace('[1,false]', '[0.12345678901234567890123456789,false]')
+    response = await post(body(tools=TOOLS, stream=stream, chat_template_kwargs={'enable_thinking': False}))
+    assert response.status_code == 200, response.text
+    if stream:
+        _, _, calls, finishes = accumulate(chunks(response))
+        assert finishes == ['tool_calls']
+        arguments = calls[0]['arguments']
+        call = {'id': calls[0]['id'], 'type': 'function',
+                'function': {'name': calls[0]['name'], 'arguments': arguments}}
+    else:
+        choice = response.json()['choices'][0]
+        assert choice['finish_reason'] == 'tool_calls'
+        call, = choice['message']['tool_calls']
+        arguments = call['function']['arguments']
+    exact = json.loads(arguments, parse_float=Decimal)
+    assert exact['n'] == Decimal('1e999')
+    assert exact['a'] == [Decimal('0.12345678901234567890123456789'), False]
+
+    endpoint.output = 'Final answer.'
+    followup = await post(body(messages=[
+        {'role': 'user', 'content': 'Review these numbers.'},
+        {'role': 'assistant', 'tool_calls': [call]},
+        {'role': 'tool', 'tool_call_id': call['id'], 'content': 'Checked.'},
+    ], chat_template_kwargs={'enable_thinking': False}))
+    assert followup.status_code == 200, followup.text
+    prompt = endpoint.records[-1][0]
+    assert '0.12345678901234567890123456789' in prompt
+    assert '1E+999' in prompt or '1e999' in prompt
+
+
+@pytest.mark.anyio
 async def test_typed_json_overflow_is_rejected(endpoint):
-    endpoint.output = DSML.replace('12.5', '1e999')
+    endpoint.output = DSML.replace('12.5', '1e9999999999999999999')
     response = await post(body(tools=TOOLS, chat_template_kwargs={'enable_thinking': False}))
     assert response.status_code == 502, response.text
 

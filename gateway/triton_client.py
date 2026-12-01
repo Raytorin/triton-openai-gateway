@@ -18,12 +18,15 @@ import httpx
 import numpy as np
 import tritonclient.grpc as grpcclient
 import tritonclient.grpc.aio as grpc_aio
+from grpc import StatusCode
 from tritonclient.utils import InferenceServerException
 from fastapi import HTTPException
 from .context_errors import backend_context_length_error
 from grpc.aio import AioRpcError
 
+from .caller_stop import CallerStopFilter, resolve_caller_stop_finish, truncate_at_caller_stop
 from .cpu_work import run_cpu
+from .exact_template import contains_decimal, exact_json_dumps
 from .generation_metadata import (
     GenerationMetadata, GenerationMetadataState, GenerationOutput, metadata_of,
     resolve_finish_reason, log_completion, GenerationMetadataError,
@@ -213,6 +216,11 @@ def _check_generation_metadata(state, expected, *, stopped_locally=False):
     resolve_finish_reason(state.metadata, stopped_locally=stopped_locally)
 
 
+def _check_generation_delta(previous_metadata, has_text):
+    if has_text and previous_metadata is not None and previous_metadata.finished:
+        raise GenerationMetadataError("Triton continued text after terminal metadata")
+
+
 
 
 def _process_completed_generation(
@@ -221,12 +229,20 @@ def _process_completed_generation(
     prompt: str,
     generated_text: str,
     reasoning_settings: ReasoningSettings | None,
-) -> tuple[str, ReasoningResult, dict[str, Any]]:
+    *,
+    has_tools: bool = False,
+) -> tuple[str, ReasoningResult, dict[str, Any], bool]:
     settings = reasoning_settings or DISABLED_REASONING_SETTINGS
     raw_generated_text = GenerationOutput(strip_prompt_echo(prompt, generated_text), metadata_of(generated_text))
     log_completion(request.model, raw_generated_text, metadata_of(raw_generated_text))
-    reasoning_result = split_reasoning_output(raw_generated_text, settings)
-    content, _ = sanitize_generated_text(reasoning_result.content)
+    structured = _structured_output_requested(request)
+    if has_tools and not structured:
+        reasoning_result = split_tool_reasoning(raw_generated_text, settings, final=True)
+    else:
+        reasoning_result = _split_visible_output(raw_generated_text, settings, structured=structured)
+    content, caller_stopped = truncate_at_caller_stop(reasoning_result.content, request.stop)
+    if not structured and not has_tools:
+        content, _ = sanitize_generated_text(content)
     usage = build_usage(
         tokenizer,
         prompt,
@@ -251,7 +267,28 @@ def _process_completed_generation(
         reasoning_tokens=reasoning_tokens,
         content_tokens=content_tokens,
     )
-    return GenerationOutput(content, metadata_of(generated_text)), reasoning_result, usage
+    return GenerationOutput(content, metadata_of(generated_text)), reasoning_result, usage, caller_stopped
+
+
+def _structured_output_requested(request: ChatCompletionRequest) -> bool:
+    return request.response_format is not None and request.response_format.type in {"json_object", "json_schema"}
+
+
+def _split_visible_output(text, settings, *, structured):
+    return ReasoningResult("", text, False) if structured else split_reasoning_output(text, settings)
+
+
+def _visible_stream_snapshot(text, stops, sanitizer, *, final=False):
+    text, caller_stopped = stops.apply(text, final=final)
+    if sanitizer is None:
+        return text, caller_stopped, caller_stopped
+    if final or caller_stopped:
+        text, protocol_stopped = sanitize_generated_text(text)
+    else:
+        text, protocol_stopped = sanitizer.sanitize(text)
+        if not protocol_stopped:
+            text = text[:-STREAM_HOLDBACK_CHARS]
+    return text, protocol_stopped or caller_stopped, caller_stopped
 
 
 def _reasoning_delta(
@@ -400,10 +437,21 @@ def _triton_grpc_error(operation: str, exc: Exception) -> HTTPException:
         status_code = 400
     else:
         status_code = 502
+    if _is_invalid_argument(exc):
+        return HTTPException(413 if status_code == 413 else 400,
+                             detail="The inference backend rejected the request")
     return HTTPException(
         status_code=status_code,
         detail=f"Triton {operation} failed: {detail}",
     )
+
+
+def _is_invalid_argument(exc: Exception) -> bool:
+    if isinstance(exc, AioRpcError):
+        return exc.code() == StatusCode.INVALID_ARGUMENT
+    return isinstance(exc, InferenceServerException) and exc.status() in {
+        "StatusCode.INVALID_ARGUMENT", "INVALID_ARGUMENT", "INVALID_ARG",
+    }
 
 
 def extract_text_output(response_json: dict[str, Any]) -> str:
@@ -922,8 +970,9 @@ async def stream_triton_text_deltas(model_name, prompt, sampling_parameters, *, 
         async with _generation_results(metadata_state, _stream_grpc_results(
             "generate-stream", model_name, inputs, outputs, streaming=True)) as results:
             async for item in results:
-                _read_grpc_generation_metadata(item, metadata_state, metadata_expected)
                 delta = "".join(_decode_numpy_strings(item.as_numpy("text_output")))
+                _check_generation_delta(metadata_state.metadata, bool(delta))
+                _read_grpc_generation_metadata(item, metadata_state, metadata_expected)
                 if delta or metadata_expected:
                     metadata = metadata_state.metadata or (GenerationMetadata() if metadata_expected else None)
                     yield GenerationOutput(delta, metadata)
@@ -936,6 +985,21 @@ async def stream_triton_text_deltas(model_name, prompt, sampling_parameters, *, 
         raise HTTPException(502, f"DeepSeek generation gRPC request failed: {exc}") from exc
 
 
+def _http_generation_parameters(sampling_parameters):
+    stops = sampling_parameters.get("stop")
+    if not isinstance(stops, list):
+        return sampling_parameters
+    # Triton HTTP Generate accepts scalar parameters only. Sending only one
+    # of several stops could cut off an earlier overlapping alternative, so
+    # apply the complete list in the gateway instead.
+    parameters = dict(sampling_parameters)
+    if len(stops) == 1:
+        parameters["stop"] = stops[0]
+    else:
+        parameters.pop("stop")
+    return parameters
+
+
 async def stream_triton_http_text_deltas(model_name, prompt, sampling_parameters):
     """Forward HTTP wire deltas and retain terminal engine metadata.
 
@@ -943,7 +1007,7 @@ async def stream_triton_http_text_deltas(model_name, prompt, sampling_parameters
     transport boundary. Equal or shared-prefix packets are still new text.
     """
     url = f"{TRITON_BASE_URL}/v2/models/{quote(model_name, safe='')}/generate_stream"
-    payload = {"text_input": prompt, "parameters": {**sampling_parameters, "stream": True}}
+    payload = {"text_input": prompt, "parameters": {**_http_generation_parameters(sampling_parameters), "stream": True}}
     metadata_expected = await _supports_generation_metadata(model_name, "http")
     if metadata_expected:
         payload["return_generation_metadata"] = True
@@ -964,9 +1028,10 @@ async def stream_triton_http_text_deltas(model_name, prompt, sampling_parameters
                     if context_error := backend_context_length_error(str(event["error"])):
                         raise context_error
                     raise HTTPException(502, "Triton generation stream failed")
+                delta = strip_prompt_echo(prompt, extract_text_output(event))
+                _check_generation_delta(state.metadata, bool(delta))
                 if metadata_expected:
                     _read_http_generation_metadata(event, state)
-                delta = strip_prompt_echo(prompt, extract_text_output(event))
                 metadata = state.metadata or (GenerationMetadata() if metadata_expected else None)
                 if delta or metadata_expected:
                     yield GenerationOutput(delta, metadata)
@@ -1042,12 +1107,15 @@ async def stream_triton_multimodal_to_openai(
 ) -> AsyncIterator[str]:
     response_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
-    sanitizer = StreamingSanitizer()
+    structured = _structured_output_requested(request)
+    sanitizer = None if structured else StreamingSanitizer()
+    stops = await run_cpu(CallerStopFilter, request.stop) if request.stop else CallerStopFilter(None)
     emitted_text = ""
     emitted_reasoning = ""
     raw_generated_text = ""
     role_sent = False
     stop_requested = False
+    caller_stopped = False
     inputs = _build_grpc_generate_inputs(
         prompt,
         sampling_parameters,
@@ -1080,8 +1148,12 @@ async def stream_triton_multimodal_to_openai(
             )
         ) as results:
             async for item in results:
+                text_chunks = _decode_numpy_strings(item.as_numpy("text_output"))
+                _check_generation_delta(metadata_state.metadata, any(text_chunks))
                 _read_grpc_generation_metadata(item, metadata_state, metadata_expected)
-                for text_chunk in _decode_numpy_strings(item.as_numpy("text_output")):
+                if caller_stopped:
+                    continue
+                for text_chunk in text_chunks:
                     event_text = strip_prompt_echo(prompt, text_chunk)
                     if metadata_expected:
                         raw_generated_text += event_text
@@ -1090,16 +1162,8 @@ async def stream_triton_multimodal_to_openai(
                     else:
                         raw_generated_text += event_text
 
-                    reasoning_result = split_reasoning_output(
-                        raw_generated_text,
-                        settings,
-                    )
-                    current_text, should_stop = sanitizer.sanitize(reasoning_result.content)
-                    safe_text = current_text
-                    if not should_stop and len(safe_text) > STREAM_HOLDBACK_CHARS:
-                        safe_text = safe_text[:-STREAM_HOLDBACK_CHARS]
-                    elif not should_stop:
-                        safe_text = ""
+                    reasoning_result = _split_visible_output(raw_generated_text, settings, structured=structured)
+                    safe_text, should_stop, caller_stopped = _visible_stream_snapshot(reasoning_result.content, stops, sanitizer)
 
                     if safe_text.startswith(emitted_text):
                         delta_text = safe_text[len(emitted_text) :]
@@ -1148,7 +1212,7 @@ async def stream_triton_multimodal_to_openai(
                     if should_stop:
                         stop_requested = True
                         break
-                if stop_requested:
+                if stop_requested and not (caller_stopped and metadata_state.metadata and metadata_state.metadata.finished):
                     break
     except HTTPException:
         raise
@@ -1165,8 +1229,8 @@ async def stream_triton_multimodal_to_openai(
     _check_generation_metadata(metadata_state, metadata_expected, stopped_locally=stop_requested)
     raw_generated_text = GenerationOutput(raw_generated_text, metadata_state.metadata)
     log_completion(request.model, raw_generated_text, metadata_state.metadata)
-    reasoning_result = split_reasoning_output(raw_generated_text, settings)
-    final_text, _ = sanitize_generated_text(reasoning_result.content)
+    reasoning_result = _split_visible_output(raw_generated_text, settings, structured=structured)
+    final_text, _, caller_stopped = _visible_stream_snapshot(reasoning_result.content, stops, sanitizer, final=True)
     reasoning_delta, emitted_reasoning = _reasoning_delta(
         reasoning_result,
         settings,
@@ -1228,10 +1292,11 @@ async def stream_triton_multimodal_to_openai(
             created,
             request.model,
             {},
-            finish_reason=resolve_finish_reason(
+            finish_reason=resolve_caller_stop_finish(
                 metadata_state.metadata,
                 token_limit_reached=completion_reached_token_limit(usage, sampling_parameters),
                 stopped_locally=stop_requested,
+                caller_stopped=caller_stopped,
             ),
             usage=usage,
         )
@@ -1362,35 +1427,52 @@ def sse_event(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
-async def iter_sse_json_events(response: httpx.Response) -> AsyncIterator[dict[str, Any]]:
-    data_lines: list[str] = []
-
-    async for line in response.aiter_lines():
-        if line == "":
-            if not data_lines:
-                continue
-
-            data = "\n".join(data_lines)
-            data_lines = []
-            if data == "[DONE]":
-                return
-
-            try:
-                yield json.loads(data)
-            except json.JSONDecodeError as exc:
-                raise HTTPException(status_code=502, detail=f"Invalid SSE payload from Triton: {data}") from exc
+async def _sse_wire_lines(response: httpx.Response) -> AsyncIterator[bytes]:
+    pending = bytearray()
+    previous_cr = False
+    async for chunk in response.aiter_bytes():
+        if not chunk:
             continue
+        if previous_cr:
+            chunk = chunk.removeprefix(b"\n")
+        previous_cr = chunk.endswith(b"\r")
+        # bytes.splitlines recognizes CR/LF only. Text splitlines would also
+        # treat characters such as U+2028 inside a JSON string as delimiters.
+        for segment in chunk.splitlines(keepends=True):
+            if segment.endswith((b"\r", b"\n")):
+                pending.extend(segment.rstrip(b"\r\n"))
+                yield bytes(pending)
+                pending.clear()
+            else:
+                pending.extend(segment)
+    if pending:
+        yield bytes(pending)
 
-        if line.startswith("data:"):
-            data_lines.append(line[5:].lstrip())
 
-    if data_lines:
-        data = "\n".join(data_lines)
-        if data != "[DONE]":
-            try:
-                yield json.loads(data)
-            except json.JSONDecodeError as exc:
-                raise HTTPException(status_code=502, detail=f"Invalid SSE payload from Triton: {data}") from exc
+async def iter_sse_json_events(response: httpx.Response) -> AsyncIterator[dict[str, Any]]:
+    data_lines: list[bytes] = []
+    first_line = True
+
+    def decode():
+        try:
+            return json.loads(b"\n".join(data_lines).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(502, "Invalid SSE payload from Triton") from exc
+
+    async for line in _sse_wire_lines(response):
+        if first_line:
+            line = line.removeprefix(b"\xef\xbb\xbf")
+            first_line = False
+        if line.startswith(b"data:"):
+            data_lines.append(line[5:].removeprefix(b" "))
+        elif not line and data_lines:
+            if data_lines == [b"[DONE]"]:
+                return
+            yield decode()
+            data_lines.clear()
+
+    if data_lines and data_lines != [b"[DONE]"]:
+        yield decode()
 
 
 async def stream_triton_to_openai(
@@ -1402,17 +1484,20 @@ async def stream_triton_to_openai(
 ) -> AsyncIterator[str]:
     response_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
-    sanitizer = StreamingSanitizer()
+    structured = _structured_output_requested(request)
+    sanitizer = None if structured else StreamingSanitizer()
+    stops = await run_cpu(CallerStopFilter, request.stop) if request.stop else CallerStopFilter(None)
     emitted_text = ""
     emitted_reasoning = ""
     raw_generated_text = ""
     role_sent = False
     stop_requested = False
+    caller_stopped = False
     generate_stream_url = f"{TRITON_BASE_URL}/v2/models/{quote(request.model, safe='')}/generate_stream"
     payload = {
         "text_input": prompt,
         "parameters": {
-            **sampling_parameters,
+            **_http_generation_parameters(sampling_parameters),
             "stream": True,
         },
     }
@@ -1463,9 +1548,12 @@ async def stream_triton_to_openai(
                         detail=f"Triton generate_stream returned error: {event['error']}",
                     )
 
+                event_text = strip_prompt_echo(prompt, extract_text_output(event))
+                _check_generation_delta(metadata_state.metadata, bool(event_text))
                 if metadata_expected:
                     _read_http_generation_metadata(event, metadata_state)
-                event_text = strip_prompt_echo(prompt, extract_text_output(event))
+                if caller_stopped:
+                    continue
                 if metadata_expected:
                     raw_generated_text += event_text
                 elif event_text.startswith(raw_generated_text):
@@ -1473,16 +1561,8 @@ async def stream_triton_to_openai(
                 else:
                     raw_generated_text += event_text
 
-                reasoning_result = split_reasoning_output(
-                    raw_generated_text,
-                    settings,
-                )
-                current_text, should_stop = sanitizer.sanitize(reasoning_result.content)
-                safe_text = current_text
-                if not should_stop and len(safe_text) > STREAM_HOLDBACK_CHARS:
-                    safe_text = safe_text[:-STREAM_HOLDBACK_CHARS]
-                elif not should_stop:
-                    safe_text = ""
+                reasoning_result = _split_visible_output(raw_generated_text, settings, structured=structured)
+                safe_text, should_stop, caller_stopped = _visible_stream_snapshot(reasoning_result.content, stops, sanitizer)
 
                 if safe_text.startswith(emitted_text):
                     delta_text = safe_text[len(emitted_text) :]
@@ -1530,13 +1610,16 @@ async def stream_triton_to_openai(
 
                 if should_stop:
                     stop_requested = True
-                    break
+                    # Only cancel work still in flight. A final packet must
+                    # be followed by a clean transport close.
+                    if not (caller_stopped and metadata_state.metadata and metadata_state.metadata.finished):
+                        break
 
     _check_generation_metadata(metadata_state, metadata_expected, stopped_locally=stop_requested)
     raw_generated_text = GenerationOutput(raw_generated_text, metadata_state.metadata)
     log_completion(request.model, raw_generated_text, metadata_state.metadata)
-    reasoning_result = split_reasoning_output(raw_generated_text, settings)
-    final_text, _ = sanitize_generated_text(reasoning_result.content)
+    reasoning_result = _split_visible_output(raw_generated_text, settings, structured=structured)
+    final_text, _, caller_stopped = _visible_stream_snapshot(reasoning_result.content, stops, sanitizer, final=True)
     reasoning_delta, emitted_reasoning = _reasoning_delta(
         reasoning_result,
         settings,
@@ -1598,10 +1681,11 @@ async def stream_triton_to_openai(
             created,
             request.model,
             {},
-            finish_reason=resolve_finish_reason(
+            finish_reason=resolve_caller_stop_finish(
                 metadata_state.metadata,
                 token_limit_reached=completion_reached_token_limit(usage, sampling_parameters),
                 stopped_locally=stop_requested,
+                caller_stopped=caller_stopped,
             ),
             usage=usage,
         )
@@ -1614,7 +1698,7 @@ async def call_triton(model_name: str, prompt: str, sampling_parameters: dict[st
     payload = {
         "text_input": prompt,
         "parameters": {
-            **sampling_parameters,
+            **_http_generation_parameters(sampling_parameters),
             "stream": False,
         },
     }
@@ -1660,13 +1744,19 @@ async def call_triton_python_chat(
         "messages": conversation,
         "sampling_parameters": sampling_parameters,
     }
+    try:
+        serialized_request = json.dumps(chat_request, ensure_ascii=False)
+    except TypeError:
+        if not contains_decimal(chat_request):
+            raise
+        serialized_request = await run_cpu(exact_json_dumps, chat_request)
     payload = _with_request_id({
         "inputs": [
             {
                 "name": "chat_request",
                 "shape": [1],
                 "datatype": "BYTES",
-                "data": [json.dumps(chat_request, ensure_ascii=False)],
+                "data": [serialized_request],
             }
         ],
         "outputs": [
@@ -1722,16 +1812,17 @@ async def stream_python_chat_to_openai(
         request.model, prompt, conversation, sampling_parameters,
     )
 
-    generated_text, reasoning_result, usage = await run_cpu(_process_completed_generation,
+    generated_text, reasoning_result, usage, caller_stopped = await run_cpu(_process_completed_generation,
         request,
         tokenizer,
         prompt,
         generated_text,
         reasoning_settings,
+        has_tools=bool(tools),
     )
     tool_calls, remaining_text = (
-        await run_cpu(extract_tool_calls, generated_text, tools, tool_parser)
-        if tools
+        await run_cpu(extract_tool_calls, generated_text, tools, tool_parser, sanitize_prose=True)
+        if tools and not _structured_output_requested(request)
         else ([], generated_text)
     )
 
@@ -1744,10 +1835,11 @@ async def stream_python_chat_to_openai(
         )
     )
 
-    finish_reason = resolve_finish_reason(
+    finish_reason = resolve_caller_stop_finish(
         metadata_of(generated_text),
         token_limit_reached=completion_reached_token_limit(usage, sampling_parameters),
         tool_calls=bool(tool_calls),
+        caller_stopped=caller_stopped,
     )
     settings = reasoning_settings or DISABLED_REASONING_SETTINGS
     if settings.expose_reasoning and reasoning_result.reasoning:
@@ -1811,7 +1903,7 @@ async def stream_python_chat_to_openai(
     yield "data: [DONE]\n\n"
 
 
-def _tool_stream_reasoning(
+def split_tool_reasoning(
     text: str, settings: ReasoningSettings, *, final: bool = False,
 ) -> ReasoningResult:
     if settings.parser == "none":
@@ -1872,7 +1964,9 @@ async def _stream_tool_aware_output(
     response_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
     settings = reasoning_settings or DISABLED_REASONING_SETTINGS
-    parser = StreamingToolParser(tools, tool_parser)
+    structured = _structured_output_requested(request)
+    parser = None if structured else StreamingToolParser(tools, tool_parser)
+    stops = await run_cpu(CallerStopFilter, request.stop) if request.stop else CallerStopFilter(None)
     sanitizer = StreamingSanitizer()
     raw_text = ""
     parsed_text = ""
@@ -1881,6 +1975,7 @@ async def _stream_tool_aware_output(
     emitted_reasoning = ""
     engine_metadata = None
     stop_requested = False
+    caller_stopped = False
     emitted_tools = False
 
     def content_deltas(deltas, *, final=False):
@@ -1891,10 +1986,13 @@ async def _stream_tool_aware_output(
             # Flush preceding prose before announcing the first function call.
             # Sanitization applies to prose only, never JSON or XML arguments.
             flush = final or "tool_calls" in delta
-            current, stopped = (sanitize_generated_text(visible_text) if flush
-                                else sanitizer.sanitize(visible_text))
+            if structured:
+                current, stopped = visible_text, False
+            else:
+                current, stopped = (sanitize_generated_text(visible_text) if flush
+                                    else sanitizer.sanitize(visible_text))
             stop_requested = stop_requested or stopped
-            if not flush and not stopped:
+            if not structured and not flush and not stopped:
                 current = current[:-STREAM_HOLDBACK_CHARS] if len(current) > STREAM_HOLDBACK_CHARS else ""
             if not current.startswith(emitted_text):
                 raise GenerationMetadataError("Tool stream revised previously emitted text")
@@ -1912,8 +2010,12 @@ async def _stream_tool_aware_output(
     async with aclosing(source) as upstream:
         async for output in upstream:
             engine_metadata = metadata_of(output) or engine_metadata
+            if caller_stopped:
+                if output:
+                    raise GenerationMetadataError("Triton continued text after terminal metadata")
+                continue
             raw_text += output
-            result = _tool_stream_reasoning(raw_text, settings)
+            result = ReasoningResult("", raw_text, False) if structured else split_tool_reasoning(raw_text, settings)
             reasoning_delta, emitted_reasoning = _reasoning_delta(
                 result, settings, emitted_reasoning, final=False,
             )
@@ -1923,34 +2025,43 @@ async def _stream_tool_aware_output(
                 raise GenerationMetadataError("Tool stream revised previously parsed content")
             text = result.content[len(parsed_text):]
             parsed_text = result.content
+            text, caller_stopped = stops.feed(text)
             try:
-                deltas = parser.feed(text)
+                deltas = parser.feed(text) if parser is not None else [{"content": text}]
             except ValueError as error:
                 raise HTTPException(502, "Invalid streamed tool output") from error
             for delta in content_deltas(deltas):
                 yield frame(delta)
-            if stop_requested:
+            if (stop_requested or caller_stopped) and not (
+                caller_stopped and engine_metadata and engine_metadata.finished
+            ):
                 break
 
     generated_text = GenerationOutput(raw_text, engine_metadata)
     log_completion(request.model, generated_text, engine_metadata)
-    result = _tool_stream_reasoning(raw_text, settings, final=True)
+    result = ReasoningResult("", raw_text, False) if structured else split_tool_reasoning(raw_text, settings, final=True)
     reasoning_delta, emitted_reasoning = _reasoning_delta(
         result, settings, emitted_reasoning, final=True,
     )
     if reasoning_delta:
         yield frame({settings.response_field: reasoning_delta})
+    text, caller_stopped = stops.feed(result.content[len(parsed_text):], final=True)
     usage = await run_cpu(build_usage, tokenizer, prompt, generated_text, reasoning_text=result.reasoning)
-    finish_reason = resolve_finish_reason(
+    finish_reason = resolve_caller_stop_finish(
         engine_metadata,
         token_limit_reached=completion_reached_token_limit(usage, sampling_parameters),
         stopped_locally=stop_requested,
+        caller_stopped=caller_stopped,
     )
+    if caller_stopped and parser is not None and parser.has_incomplete_call:
+        finish_reason = "length"
     try:
-        deltas = ([] if stop_requested else parser.feed(
-            result.content[len(parsed_text):], final=True,
-            allow_incomplete=finish_reason == "length",
-        ))
+        if stop_requested:
+            deltas = []
+        elif parser is not None:
+            deltas = parser.feed(text, final=True, allow_incomplete=finish_reason == "length")
+        else:
+            deltas = [{"content": text}]
     except ValueError as error:
         raise HTTPException(502, "Invalid streamed tool output") from error
     for delta in content_deltas(deltas, final=True):
@@ -1964,7 +2075,7 @@ async def _stream_tool_aware_output(
         model=request.model, reasoning_mode=settings.mode, reasoning_parser=settings.parser,
         reasoning_detected=result.detected, reasoning_incomplete=result.incomplete,
         reasoning_tokens=reasoning_tokens, content_tokens=content_tokens)
-    log_chat_response_debug(request, raw_text, visible_text, parser.calls, finish_reason)
+    log_chat_response_debug(request, raw_text, visible_text, parser.calls if parser is not None else [], finish_reason)
     yield frame({}, finish_reason=finish_reason, usage=usage)
     yield "data: [DONE]\n\n"
 

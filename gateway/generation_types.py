@@ -57,7 +57,7 @@ async def backend_events(source: AsyncIterator[str]) -> AsyncIterator[Generation
     """Adapt existing backend serializers at one boundary; no HTTP loopback."""
     try:
         async for frame in source:
-            for line in frame.splitlines():
+            for line in frame.replace("\r", "\n").split("\n"):
                 if not line.startswith("data:"):
                     continue
                 data = line[5:].strip()

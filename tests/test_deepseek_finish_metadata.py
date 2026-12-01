@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from test_deepseek_protocol import body, chunks, endpoint, post
+from test_deepseek_protocol import DSML, TOOLS, body, chunks, endpoint, post
 
 
 @pytest.fixture
@@ -55,6 +55,50 @@ def engine_response(text, *, finished=False, reason=None, prompt_tokens=29,
     arrays = {'text_output': np.asarray([text.encode()], dtype=np.object_),
               'generation_metadata': np.asarray([json.dumps(envelope).encode()], dtype=np.object_)}
     return SimpleNamespace(as_numpy=lambda name: arrays.get(name))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('endpoint', ['v41-flash-1017'], indirect=True)
+@pytest.mark.parametrize('route', ['/v1/chat/completions', '/v1/responses'])
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('failure', ['transport', 'text', 'changed_terminal'])
+async def test_late_stream_failure_cannot_release_tool_calls(
+        endpoint, metadata_engine, monkeypatch, route, stream, failure):
+    import gateway.triton_client as tc
+
+    (endpoint.path / 'gateway.json').write_text('{"reasoning":{"mode":"disabled"}}')
+    reached = []
+
+    async def wire(*args, **kwargs):
+        yield engine_response('Visible answer\n' + DSML, finished=True, reason='stop')
+        reached.append('after_terminal')
+        if failure == 'transport':
+            raise RuntimeError('late upstream failure')
+        if failure == 'text':
+            yield engine_response('late text', finished=True, reason='stop')
+        else:
+            yield engine_response('', finished=True, reason='length')
+
+    monkeypatch.setattr(tc, '_stream_grpc_results', wire)
+    request = (body(stream=stream, tools=TOOLS) if route.endswith('completions') else
+               {'model': 'deepseek', 'input': 'hello', 'stream': stream,
+                'tools': [{'type': 'function', **TOOLS[0]['function']}]})
+    response = await post(request, route)
+
+    if not stream:
+        assert response.status_code == 502, response.text
+    else:
+        assert response.status_code == 200, response.text
+        events = chunks(response)
+        assert any('error' in event or event.get('type') == 'error' for event in events), response.text
+        if route.endswith('completions'):
+            choices = [choice for event in events for choice in event.get('choices', [])]
+            assert 'Visible answer' in ''.join(choice['delta'].get('content', '') for choice in choices)
+            assert not any(choice.get('finish_reason') or choice['delta'].get('tool_calls') for choice in choices)
+        else:
+            assert events[-1]['type'] == 'response.failed'
+            assert not any(event.get('item', {}).get('type') == 'function_call' for event in events)
+    assert reached == ['after_terminal']
 
 
 @pytest.mark.anyio
