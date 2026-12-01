@@ -240,15 +240,46 @@ embeddings и rerank находятся в [примерах API](examples/REQUE
 | `GET /ready` | Readiness gateway и Triton |
 | `GET /metrics` | Prometheus-метрики gateway |
 | `GET /docs` | Интерактивная OpenAPI-документация |
-| `GET /v1/models` | Модели, известные Triton repository |
+| `GET /v1/models` | Доступные модели Triton и настроенные модели транскрипции |
 | `POST /v1/responses`, `POST /responses` | Responses без хранения, JSON/SSE и история на стороне клиента |
 | `POST /v1/chat/completions` | Чат, tools и мультимодальные запросы |
+| `POST /v1/audio/transcriptions` | Распознавание речи из загруженного файла |
 | `POST /v1/embeddings` | Текстовые embeddings |
 | `POST /v1/hybrid_embeddings` | Dense и лексические sparse embeddings BGE-M3 |
 | `POST /rerank`, `/v1/rerank`, `/v2/rerank` | Reranking документов |
 
 Raw Triton HTTP, gRPC и metrics остаются доступными на портах `8000`, `8001` и
 `8002`.
+
+### Транскрипция аудио
+
+Задайте переменную `GATEWAY_AUDIO_TRANSCRIPTION_MODELS` в окружении gateway.
+Поддерживаются модели Whisper в формате Transformers. В Helm переменную
+можно передать через `gateway.extraEnv`. Пример для Whisper Large, если
+веса доступны по пути `/models/whisper-large`.
+
+```json
+{"openai/whisper-large":{"model":"/models/whisper-large","device":"-1"}}
+```
+
+Ключ в JSON задаёт публичное имя модели, которое появится в `GET /v1/models`.
+Значение `-1` запускает распознавание на CPU. Если ресурсы GPU выделены под
+распознавание, укажите устройство, например `cuda:0`. Веса загружаются при
+первом запросе.
+
+```bash
+curl http://localhost:8080/v1/audio/transcriptions \
+  -F 'model=openai/whisper-large' \
+  -F 'file=@sample.wav'
+```
+
+Файл передаётся через multipart. Лимиты — 25 МиБ на файл и час аудио.
+Можно указать язык через `language`, подсказку через `prompt` и температуру
+через `temperature`. По умолчанию ответ содержит текст в поле `text`.
+Через `response_format` можно получить обычный текст, JSON с таймкодами
+или субтитры SRT/VTT. Для JSON с таймкодами выберите один уровень — по словам
+или по сегментам. У сегментов есть поля `id`, `start`, `end` и `text`.
+Ответ приходит по завершении распознавания.
 
 ## Документация
 

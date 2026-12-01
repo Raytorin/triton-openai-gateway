@@ -239,15 +239,44 @@ embeddings, and reranking are in
 | `GET /ready` | Gateway and Triton readiness |
 | `GET /metrics` | Gateway Prometheus metrics |
 | `GET /docs` | Interactive OpenAPI documentation |
-| `GET /v1/models` | Models known to the Triton repository |
+| `GET /v1/models` | Available Triton models and configured transcription models |
 | `POST /v1/responses`, `POST /responses` | Stateless Responses with JSON/SSE and client-managed history |
 | `POST /v1/chat/completions` | Chat, tools, and multimodal requests |
+| `POST /v1/audio/transcriptions` | Transcription of uploaded audio using a configured ASR model |
 | `POST /v1/embeddings` | Text embeddings |
 | `POST /v1/hybrid_embeddings` | BGE-M3 dense and lexical sparse embeddings |
 | `POST /rerank`, `/v1/rerank`, `/v2/rerank` | Document reranking |
 
 Raw Triton HTTP, gRPC, and metrics remain available on ports `8000`, `8001`,
 and `8002`.
+
+### Audio transcription
+
+Set `GATEWAY_AUDIO_TRANSCRIPTION_MODELS` in the gateway environment to enable
+one or more Transformers-compatible Whisper checkpoints. With Helm, pass it
+through `gateway.extraEnv`. For
+example, mount Whisper Large at `/models/whisper-large` and use this value:
+
+```json
+{"openai/whisper-large":{"model":"/models/whisper-large","device":"-1"}}
+```
+
+The JSON key is the public model ID and appears in `GET /v1/models`. A device of
+`-1` uses the CPU. Use a CUDA device such as `cuda:0` if the gateway has GPU
+capacity reserved for ASR. The gateway loads the checkpoint on first use.
+
+```bash
+curl http://localhost:8080/v1/audio/transcriptions \
+  -F 'model=openai/whisper-large' \
+  -F 'file=@sample.wav'
+```
+
+The endpoint accepts multipart uploads up to 25 MiB and one hour of decoded
+audio. `language`, `prompt` and `temperature` are optional. The default response
+is `{"text":"..."}`. Use `response_format` for text, verbose JSON with timestamps,
+or SRT/VTT subtitles. For verbose JSON, choose one timestamp granularity,
+`word` or `segment`. Segment entries include `id`, `start`, `end` and `text`.
+The endpoint returns the completed transcription.
 
 ## Documentation
 

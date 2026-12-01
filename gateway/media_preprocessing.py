@@ -10,18 +10,14 @@ import json
 import math
 import os
 import socket
-import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from .asr import asr_model_lock, get_asr_pipeline
 from .settings import logger
-
-
-_asr_pipelines: dict[tuple[str, str], Any] = {}
-_asr_lock = threading.Lock()
 
 
 DEFAULT_MAX_REMOTE_MEDIA_BYTES = 200 * 1024 * 1024
@@ -509,17 +505,18 @@ def _transcribe_audio(audio_path: Path, settings: VllmMediaSettings) -> str:
             "to point to a local ASR model"
         )
 
-    pipeline = _get_asr_pipeline(settings)
     kwargs = {
         "chunk_length_s": settings.audio_chunk_length_seconds,
         "stride_length_s": settings.audio_stride_length_seconds,
     }
-    try:
-        result = pipeline(str(audio_path), **kwargs)
-    except TypeError:
-        result = pipeline(str(audio_path))
-    except Exception as exc:
-        raise VllmMediaProcessingError(f"ASR processing failed: {exc}") from exc
+    with asr_model_lock(settings.audio_asr_model, settings.audio_asr_device):
+        pipeline = _get_asr_pipeline(settings)
+        try:
+            result = pipeline(str(audio_path), **kwargs)
+        except TypeError:
+            result = pipeline(str(audio_path))
+        except Exception as exc:
+            raise VllmMediaProcessingError(f"ASR processing failed: {exc}") from exc
 
     text = result.get("text") if isinstance(result, dict) else result
     if not isinstance(text, str) or not text.strip():
@@ -528,30 +525,7 @@ def _transcribe_audio(audio_path: Path, settings: VllmMediaSettings) -> str:
 
 
 def _get_asr_pipeline(settings: VllmMediaSettings):
-    key = (settings.audio_asr_model, settings.audio_asr_device)
-    with _asr_lock:
-        cached = _asr_pipelines.get(key)
-        if cached is not None:
-            return cached
-
-        from transformers import pipeline
-
-        try:
-            device: int | str = int(settings.audio_asr_device)
-        except ValueError:
-            device = settings.audio_asr_device
-        logger.info(
-            "Loading gateway ASR model '%s' on device '%s'",
-            settings.audio_asr_model,
-            device,
-        )
-        asr = pipeline(
-            "automatic-speech-recognition",
-            model=settings.audio_asr_model,
-            device=device,
-        )
-        _asr_pipelines[key] = asr
-        return asr
+    return get_asr_pipeline(settings.audio_asr_model, settings.audio_asr_device)
 
 
 def _materialize_payload(

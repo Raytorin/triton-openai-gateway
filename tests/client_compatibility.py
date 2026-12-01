@@ -25,6 +25,8 @@ def serve():
     from unittest.mock import AsyncMock, patch
     from fastapi.testclient import TestClient
     from gateway.app import app
+    from gateway.asr import Timestamp, Transcript
+    from gateway.audio_models import AUDIO_TRANSCRIPTIONS_PATH
     from gateway.generation_types import GenerationResult, GenerationStream, GenerationEvent
 
     captured = []
@@ -203,6 +205,20 @@ def serve():
                     side_effect=AssertionError("Overflow must be rejected before inference"))))
                 return TestClient(app).post(path, json=body)
 
+    def audio_response(body, content_type):
+        def transcribe(file, profile, *, language, prompt, temperature, timestamps):
+            assert file.read() == b"sample audio"
+            text = "Sample audio."
+            chunks = (Timestamp("Sample", 0.05, 0.45),) if timestamps == "word" else ()
+            return Transcript(text, 0.8, language or "english", chunks)
+
+        models = '{"audio-fixture":{"model":"fixture-whisper"}}'
+        with (
+            patch.dict(os.environ, {"GATEWAY_AUDIO_TRANSCRIPTION_MODELS": models}),
+            patch("gateway.audio_transcriptions.transcribe", transcribe),
+        ):
+            return TestClient(app).post(AUDIO_TRANSCRIPTIONS_PATH, content=body, headers={"Content-Type": content_type})
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -212,15 +228,20 @@ def serve():
             self.end_headers()
             self.wfile.write(json.dumps(captured).encode())
         def do_POST(self):
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            captured.append({"path": self.path, "body": body})
-            if body.get("model") == "deepseek-fixture":
-                response = deepseek_response(body, captured[-1])
-            elif body.get("model") == "context-overflow-fixture":
-                response = context_response(self.path, body)
+            payload = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == AUDIO_TRANSCRIPTIONS_PATH:
+                captured.append({"path": self.path})
+                response = audio_response(payload, self.headers["Content-Type"])
             else:
-                with patch("gateway.responses.generation.generate", generate), patch("gateway.app.generate", generate):
-                    response = TestClient(app).post(self.path, json=body)
+                body = json.loads(payload)
+                captured.append({"path": self.path, "body": body})
+                if body.get("model") == "deepseek-fixture":
+                    response = deepseek_response(body, captured[-1])
+                elif body.get("model") == "context-overflow-fixture":
+                    response = context_response(self.path, body)
+                else:
+                    with patch("gateway.responses.generation.generate", generate), patch("gateway.app.generate", generate):
+                        response = TestClient(app).post(self.path, json=body)
             self.send_response(response.status_code)
             for k,v in response.headers.items():
                 if k.lower() not in {"transfer-encoding", "connection"}:
@@ -545,9 +566,20 @@ def check_clients(url):
             else:
                 raise AssertionError(f"{route}: non-context HTTP {status} was accepted")
     print("openai/litellm: Chat/Responses context overflow, streaming preflight, and non-context errors passed")
+    sample = ("sample.wav", b"sample audio", "audio/wav")
+    transcription = client.audio.transcriptions.create(
+        model="audio-fixture", file=sample, response_format="verbose_json", timestamp_granularities=["word"],
+    )
+    assert transcription.text == "Sample audio." and transcription.language == "english"
+    assert transcription.words[0].word == "Sample" and transcription.words[0].end == 0.45
+    lite_audio = litellm.transcription(
+        model="openai/audio-fixture", file=sample, api_base=url+"/v1", api_key="fixture", max_retries=0,
+    )
+    assert lite_audio.text == "Sample audio.", lite_audio
+    print("openai/litellm: multipart audio transcription and SDK word timestamps passed")
     captured = httpx.get(url+"/captured").json()
     print(json.dumps({"openai": version("openai"), "litellm": version("litellm"),
-        "requests": len(captured), "routes": ["/v1/responses", "/v1/chat/completions"],
+        "requests": len(captured), "routes": ["/v1/responses", "/v1/chat/completions", "/v1/audio/transcriptions"],
         "deepseek_production_gateway_requests": deep_requests, "chat_thinking_wire_cases": len(chat_cases), "reasoning_effort_forwarding": ["high", "xhigh"], "injected_default_limit": False,
         "litellm_minimum_explicit_limit": 16, "litellm_invalid_integer_limits_normalized": True,
         "sdk_incomplete_requires_terminal_event_handling": True,
