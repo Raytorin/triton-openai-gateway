@@ -79,6 +79,25 @@ def test_literals_match_without_a_duplicate_bos(qualification):
     assert all(item['matched'] for item in report['cases'])
 
 
+def test_1017_none_effort_can_qualify_non_thinking_prompt(qualification):
+    validate, config, reference, _ = qualification
+    checkpoint = Path(config['model'])
+    template = checkpoint / 'chat_template.jinja'
+    template.write_bytes((FIXTURE / 'v41-flash-1017/chat_template.jinja').read_bytes())
+    reference['artifacts'][template.name] = sha256(template.read_bytes()).hexdigest()
+    reference['cases'] = [{
+        'name': 'no-thinking-with-none-effort',
+        'request': {
+            'messages': [{'role': 'user', 'content': 'hello'}],
+            'chat_template_kwargs': {'enable_thinking': False},
+            'reasoning_effort': 'none',
+        },
+        'expected_prompt': '<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜></think>',
+        'expected_token_ids': [0, 3, 10, 4, 7],
+    }]
+    assert validate(config, reference, tokenizer=SyntheticTokenizer(checkpoint))['matched']
+
+
 def test_wrong_token_id_reports_first_difference_without_prompt_payload(qualification):
     validate, config, reference, tokenizer = qualification
     reference['cases'][0]['expected_token_ids'][2] = 99

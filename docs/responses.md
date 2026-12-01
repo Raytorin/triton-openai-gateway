@@ -157,6 +157,14 @@ must separately control repeated execution of client-side functions.
 
 ## Streaming and errors
 
+With tools declared, streaming generation backends continue to emit
+`response.output_text.delta` when the model answers in text. Function calls emit
+`response.output_item.added` with the call ID and full name, followed by
+`response.function_call_arguments.delta`. Accumulate argument fragments for each
+item and wait for a successful terminal response before executing the functions.
+An incomplete response can contain partial arguments. See the
+[streaming transport and parser limits](configuration.md#chat-streaming-usage-and-errors).
+
 Events include response.created/in_progress; output_item.added/done;
 content_part.added/done; output_text.delta/done; function_call_arguments.delta/done;
 and exactly one terminal response.completed/incomplete/failed. All carry increasing

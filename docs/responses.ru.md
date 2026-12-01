@@ -160,6 +160,13 @@ ID ответа служит для согласования событий те
 
 ## Streaming и ошибки
 
+При наличии tools потоковые backend продолжают передавать текст через
+`response.output_text.delta`. Вызов функции начинается с `response.output_item.added`,
+содержащего ID вызова и полное имя, затем приходят
+`response.function_call_arguments.delta`. Объединяйте фрагменты аргументов для каждого
+элемента и выполняйте функции после успешного завершения ответа. Незавершённый ответ
+может содержать неполные аргументы. См. [ограничения транспорта и парсера](configuration.ru.md#статистика-и-ошибки-в-стриме-chat).
+
 События: response.created/in_progress; output_item.added/done;
 content_part.added/done; output_text.delta/done; function_call_arguments.delta/done;
 и ровно одно терминальное response.completed/incomplete/failed. sequence_number

@@ -907,17 +907,17 @@ def _validate_hybrid_embedding_payload(
     return result
 
 
-async def stream_triton_text_deltas(model_name, prompt, sampling_parameters, *, media=None):
+async def stream_triton_text_deltas(model_name, prompt, sampling_parameters, *, media=None, images=None):
     """Consume Triton wire deltas after GenerateRequest.create_response slicing.
 
     The engine's cumulative RequestOutput.text is a different boundary. Input
     echo is already disabled by _build_grpc_generate_inputs, so each tensor is
     forwarded exactly once, including identical or shared-prefix deltas.
     """
-    inputs = _build_grpc_generate_inputs(prompt, sampling_parameters, [], stream=True,
+    inputs = _build_grpc_generate_inputs(prompt, sampling_parameters, images or [], stream=True,
                                          **({"media": media} if media is not None else {}))
     outputs, metadata_expected = await _generation_outputs(model_name, inputs)
-    metadata_state = _GenerationCallMetadata(visual=_has_visual_input(media=media))
+    metadata_state = _GenerationCallMetadata(visual=_has_visual_input(images, media))
     try:
         async with _generation_results(metadata_state, _stream_grpc_results(
             "generate-stream", model_name, inputs, outputs, streaming=True)) as results:
@@ -934,6 +934,43 @@ async def stream_triton_text_deltas(model_name, prompt, sampling_parameters, *, 
         raise _triton_grpc_error("DeepSeek generation gRPC infer", exc) from exc
     except Exception as exc:
         raise HTTPException(502, f"DeepSeek generation gRPC request failed: {exc}") from exc
+
+
+async def stream_triton_http_text_deltas(model_name, prompt, sampling_parameters):
+    """Forward HTTP wire deltas and retain terminal engine metadata.
+
+    GenerateRequest.create_response slices cumulative engine output before the
+    transport boundary. Equal or shared-prefix packets are still new text.
+    """
+    url = f"{TRITON_BASE_URL}/v2/models/{quote(model_name, safe='')}/generate_stream"
+    payload = {"text_input": prompt, "parameters": {**sampling_parameters, "stream": True}}
+    metadata_expected = await _supports_generation_metadata(model_name, "http")
+    if metadata_expected:
+        payload["return_generation_metadata"] = True
+    state = _GenerationCallMetadata()
+    with state, triton_call("generate-stream", model_name, "http"):
+        async with get_http_client().stream(
+            "POST", url, json=payload, headers=_request_headers(),
+        ) as response:
+            if response.status_code != 200:
+                error_text = (await response.aread()).decode("utf-8", errors="replace")
+                if context_error := backend_context_length_error(error_text):
+                    raise context_error
+                raise HTTPException(502, "Triton generation stream failed")
+            async for event in iter_sse_json_events(response):
+                if not isinstance(event, dict):
+                    raise GenerationMetadataError("Invalid generation stream event from Triton")
+                if "error" in event:
+                    if context_error := backend_context_length_error(str(event["error"])):
+                        raise context_error
+                    raise HTTPException(502, "Triton generation stream failed")
+                if metadata_expected:
+                    _read_http_generation_metadata(event, state)
+                delta = strip_prompt_echo(prompt, extract_text_output(event))
+                metadata = state.metadata or (GenerationMetadata() if metadata_expected else None)
+                if delta or metadata_expected:
+                    yield GenerationOutput(delta, metadata)
+        _check_generation_metadata(state, metadata_expected)
 
 
 async def call_triton_multimodal(
@@ -1774,6 +1811,164 @@ async def stream_python_chat_to_openai(
     yield "data: [DONE]\n\n"
 
 
+def _tool_stream_reasoning(
+    text: str, settings: ReasoningSettings, *, final: bool = False,
+) -> ReasoningResult:
+    if settings.parser == "none":
+        return ReasoningResult("", text, False)
+
+    tool_starts = [index for marker in ("<tool_call>", "<function=")
+                   if (index := text.find(marker)) >= 0]
+    stripped = text.lstrip()
+    if stripped.startswith(("{", "[")):
+        tool_starts.append(len(text) - len(stripped))
+    tool_start = min(tool_starts, default=len(text))
+    openings = [(index, tag) for tag in ("<think>", "<thinking>")
+                if 0 <= (index := text.find(tag)) < tool_start]
+    opening, tag = min(openings, default=(-1, ""))
+    active = opening >= 0 or (settings.enable_thinking and settings.prefills_thinking)
+    reasoning_start = opening + len(tag) if opening >= 0 else 0
+    closings = [(index, tag) for tag in ("</think>", "</thinking>")
+                if (index := text.find(tag, reasoning_start)) >= 0]
+    closing, closing_tag = min(closings, default=(-1, ""))
+    if active:
+        # A tool or JSON example inside an explicitly opened/prefilled reasoning
+        # section stays there until the actual closing boundary arrives.
+        if closing < 0:
+            prefix = text[:opening] if opening >= 0 else ""
+            return ReasoningResult(text[reasoning_start:].strip(), prefix, True, incomplete=True)
+        end = closing + len(closing_tag)
+        prefix = split_reasoning_output(text[:end], settings)
+        return ReasoningResult(prefix.reasoning, prefix.content + text[end:].lstrip(), True)
+    if 0 <= closing < tool_start:
+        end = closing + len(closing_tag)
+        prefix = split_reasoning_output(text[:end], settings)
+        return ReasoningResult(prefix.reasoning, prefix.content + text[end:].lstrip(), prefix.detected)
+    if tool_starts:
+        # Tool strings can contain literal reasoning/role tags. Protect the
+        # payload while retaining the existing implicit reasoning-to-tool path.
+        prefix = split_reasoning_output(text[:tool_start] + "<tool_call>", settings)
+        return ReasoningResult(prefix.reasoning,
+            prefix.content.removesuffix("<tool_call>") + text[tool_start:], prefix.detected)
+
+    result = split_reasoning_output(text, settings)
+    if final:
+        return result
+    holdback = 0
+    for marker in ("<think>", "<thinking>", "</think>", "</thinking>"):
+        for length in range(1, len(marker)):
+            if result.content.endswith(marker[:length]):
+                holdback = max(holdback, length)
+    content = result.content[:-holdback] if holdback else result.content
+    return ReasoningResult(result.reasoning, content, result.detected, result.incomplete)
+
+
+async def _stream_tool_aware_output(
+    request, tokenizer, prompt, sampling_parameters, tools, tool_parser,
+    reasoning_settings, source,
+):
+    from .tool_stream import StreamingToolParser
+
+    response_id = f"chatcmpl-{uuid.uuid4().hex}"
+    created = int(time.time())
+    settings = reasoning_settings or DISABLED_REASONING_SETTINGS
+    parser = StreamingToolParser(tools, tool_parser)
+    sanitizer = StreamingSanitizer()
+    raw_text = ""
+    parsed_text = ""
+    visible_text = ""
+    emitted_text = ""
+    emitted_reasoning = ""
+    engine_metadata = None
+    stop_requested = False
+    emitted_tools = False
+
+    def content_deltas(deltas, *, final=False):
+        nonlocal visible_text, emitted_text, stop_requested, emitted_tools
+        for delta in [*deltas, *([{}] if final else [])]:
+            if "content" in delta:
+                visible_text += delta["content"]
+            # Flush preceding prose before announcing the first function call.
+            # Sanitization applies to prose only, never JSON or XML arguments.
+            flush = final or "tool_calls" in delta
+            current, stopped = (sanitize_generated_text(visible_text) if flush
+                                else sanitizer.sanitize(visible_text))
+            stop_requested = stop_requested or stopped
+            if not flush and not stopped:
+                current = current[:-STREAM_HOLDBACK_CHARS] if len(current) > STREAM_HOLDBACK_CHARS else ""
+            if not current.startswith(emitted_text):
+                raise GenerationMetadataError("Tool stream revised previously emitted text")
+            if text := current[len(emitted_text):]:
+                emitted_text = current
+                yield {"content": text}
+            if "tool_calls" in delta and not stop_requested:
+                emitted_tools = True
+                yield delta
+
+    def frame(delta, **kwargs):
+        return sse_event(build_openai_chunk(response_id, created, request.model, delta, **kwargs))
+
+    yield frame({"role": "assistant"})
+    async with aclosing(source) as upstream:
+        async for output in upstream:
+            engine_metadata = metadata_of(output) or engine_metadata
+            raw_text += output
+            result = _tool_stream_reasoning(raw_text, settings)
+            reasoning_delta, emitted_reasoning = _reasoning_delta(
+                result, settings, emitted_reasoning, final=False,
+            )
+            if reasoning_delta:
+                yield frame({settings.response_field: reasoning_delta})
+            if not result.content.startswith(parsed_text):
+                raise GenerationMetadataError("Tool stream revised previously parsed content")
+            text = result.content[len(parsed_text):]
+            parsed_text = result.content
+            try:
+                deltas = parser.feed(text)
+            except ValueError as error:
+                raise HTTPException(502, "Invalid streamed tool output") from error
+            for delta in content_deltas(deltas):
+                yield frame(delta)
+            if stop_requested:
+                break
+
+    generated_text = GenerationOutput(raw_text, engine_metadata)
+    log_completion(request.model, generated_text, engine_metadata)
+    result = _tool_stream_reasoning(raw_text, settings, final=True)
+    reasoning_delta, emitted_reasoning = _reasoning_delta(
+        result, settings, emitted_reasoning, final=True,
+    )
+    if reasoning_delta:
+        yield frame({settings.response_field: reasoning_delta})
+    usage = await run_cpu(build_usage, tokenizer, prompt, generated_text, reasoning_text=result.reasoning)
+    finish_reason = resolve_finish_reason(
+        engine_metadata,
+        token_limit_reached=completion_reached_token_limit(usage, sampling_parameters),
+        stopped_locally=stop_requested,
+    )
+    try:
+        deltas = ([] if stop_requested else parser.feed(
+            result.content[len(parsed_text):], final=True,
+            allow_incomplete=finish_reason == "length",
+        ))
+    except ValueError as error:
+        raise HTTPException(502, "Invalid streamed tool output") from error
+    for delta in content_deltas(deltas, final=True):
+        yield frame(delta)
+    if emitted_tools and finish_reason != "length":
+        finish_reason = "tool_calls"
+    reasoning_tokens, content_tokens = await run_cpu(
+        observe_reasoning_result, request.model, tokenizer, settings, result,
+    )
+    log_event(logger, "chat.reasoning_processed", "Reasoning policy applied to chat response",
+        model=request.model, reasoning_mode=settings.mode, reasoning_parser=settings.parser,
+        reasoning_detected=result.detected, reasoning_incomplete=result.incomplete,
+        reasoning_tokens=reasoning_tokens, content_tokens=content_tokens)
+    log_chat_response_debug(request, raw_text, visible_text, parser.calls, finish_reason)
+    yield frame({}, finish_reason=finish_reason, usage=usage)
+    yield "data: [DONE]\n\n"
+
+
 async def stream_tool_aware_response(
     request: ChatCompletionRequest,
     tokenizer,
@@ -1783,93 +1978,13 @@ async def stream_tool_aware_response(
     tool_parser: str | None = None,
     reasoning_settings: ReasoningSettings | None = None,
 ) -> AsyncIterator[str]:
-    response_id = f"chatcmpl-{uuid.uuid4().hex}"
-    created = int(time.time())
-
-    generated_text = await call_triton(request.model, prompt, sampling_parameters)
-    generated_text, reasoning_result, usage = await run_cpu(_process_completed_generation,
-        request,
-        tokenizer,
-        prompt,
-        generated_text,
-        reasoning_settings,
-    )
-    tool_calls, remaining_text = await run_cpu(extract_tool_calls, generated_text, tools, tool_parser)
-
-    yield sse_event(
-        build_openai_chunk(
-            response_id,
-            created,
-            request.model,
-            {"role": "assistant"},
-        )
-    )
-
-    finish_reason = resolve_finish_reason(
-        metadata_of(generated_text),
-        token_limit_reached=completion_reached_token_limit(usage, sampling_parameters),
-        tool_calls=bool(tool_calls),
-    )
-    settings = reasoning_settings or DISABLED_REASONING_SETTINGS
-    if settings.expose_reasoning and reasoning_result.reasoning:
-        yield sse_event(
-            build_openai_chunk(
-                response_id,
-                created,
-                request.model,
-                reasoning_message_fields(reasoning_result, settings),
-            )
-        )
-    # Match JSON output order so Responses output can be replayed verbatim
-    # before the client appends function_call_output items.
-    if remaining_text:
-        yield sse_event(
-            build_openai_chunk(
-                response_id,
-                created,
-                request.model,
-                {"content": remaining_text},
-            )
-        )
-    if tool_calls:
-        if finish_reason != "length":
-            finish_reason = "tool_calls"
-        for index, tool_call in enumerate(tool_calls):
-            yield sse_event(
-                build_openai_chunk(
-                    response_id,
-                    created,
-                    request.model,
-                    {
-                        "tool_calls": [
-                            {
-                                "index": index,
-                                **tool_call,
-                            }
-                        ]
-                    },
-                )
-            )
-
-    log_chat_response_debug(
-        request,
-        generated_text,
-        remaining_text,
-        tool_calls,
-        finish_reason,
-    )
-
-    yield sse_event(
-        build_openai_chunk(
-            response_id,
-            created,
-            request.model,
-            {},
-            finish_reason=finish_reason,
-            usage=usage,
-        )
-    )
-    yield "data: [DONE]\n\n"
+    source = stream_triton_http_text_deltas(request.model, prompt, sampling_parameters)
+    async with aclosing(_stream_tool_aware_output(
+        request, tokenizer, prompt, sampling_parameters, tools, tool_parser,
+        reasoning_settings, source,
+    )) as events:
+        async for event in events:
+            yield event
 
 
 async def stream_tool_aware_multimodal_response(
@@ -1883,99 +1998,15 @@ async def stream_tool_aware_multimodal_response(
     media: MediaPayloads | None = None,
     reasoning_settings: ReasoningSettings | None = None,
 ) -> AsyncIterator[str]:
-    response_id = f"chatcmpl-{uuid.uuid4().hex}"
-    created = int(time.time())
-
-    generated_text = await call_triton_multimodal(
-        request.model,
-        prompt,
-        sampling_parameters,
-        images,
-        media,
+    source = stream_triton_text_deltas(
+        request.model, prompt, sampling_parameters, media=media, images=images,
     )
-    generated_text, reasoning_result, usage = await run_cpu(_process_completed_generation,
-        request,
-        tokenizer,
-        prompt,
-        generated_text,
-        reasoning_settings,
-    )
-    tool_calls, remaining_text = await run_cpu(extract_tool_calls, generated_text, tools, tool_parser)
-
-    yield sse_event(
-        build_openai_chunk(
-            response_id,
-            created,
-            request.model,
-            {"role": "assistant"},
-        )
-    )
-
-    finish_reason = resolve_finish_reason(
-        metadata_of(generated_text),
-        token_limit_reached=completion_reached_token_limit(usage, sampling_parameters),
-        tool_calls=bool(tool_calls),
-    )
-    settings = reasoning_settings or DISABLED_REASONING_SETTINGS
-    if settings.expose_reasoning and reasoning_result.reasoning:
-        yield sse_event(
-            build_openai_chunk(
-                response_id,
-                created,
-                request.model,
-                reasoning_message_fields(reasoning_result, settings),
-            )
-        )
-    # Match JSON output order so Responses output can be replayed verbatim
-    # before the client appends function_call_output items.
-    if remaining_text:
-        yield sse_event(
-            build_openai_chunk(
-                response_id,
-                created,
-                request.model,
-                {"content": remaining_text},
-            )
-        )
-    if tool_calls:
-        if finish_reason != "length":
-            finish_reason = "tool_calls"
-        for index, tool_call in enumerate(tool_calls):
-            yield sse_event(
-                build_openai_chunk(
-                    response_id,
-                    created,
-                    request.model,
-                    {
-                        "tool_calls": [
-                            {
-                                "index": index,
-                                **tool_call,
-                            }
-                        ]
-                    },
-                )
-            )
-
-    log_chat_response_debug(
-        request,
-        generated_text,
-        remaining_text,
-        tool_calls,
-        finish_reason,
-    )
-
-    yield sse_event(
-        build_openai_chunk(
-            response_id,
-            created,
-            request.model,
-            {},
-            finish_reason=finish_reason,
-            usage=usage,
-        )
-    )
-    yield "data: [DONE]\n\n"
+    async with aclosing(_stream_tool_aware_output(
+        request, tokenizer, prompt, sampling_parameters, tools, tool_parser,
+        reasoning_settings, source,
+    )) as events:
+        async for event in events:
+            yield event
 
 
 async def stream_tool_aware_native_multimodal_response(
