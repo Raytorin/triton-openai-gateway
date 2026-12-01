@@ -195,7 +195,7 @@ class ModelRegistry:
             started_at = time.monotonic()
             try:
                 from .deepseek import is_deepseek_profile
-                if self.get_backend(model_name) == "vllm_deepseek" or is_deepseek_profile(model_path):
+                if is_deepseek_profile(model_path, backend=self.get_backend(model_name)):
                     from transformers import TokenizersBackend
                     tokenizer = TokenizersBackend.from_pretrained(tokenizer_path_str,
                         local_files_only=True, trust_remote_code=False)

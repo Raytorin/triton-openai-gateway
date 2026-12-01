@@ -62,8 +62,12 @@ their NVIDIA copyright and license headers.
 
 The immutable `tests/fixtures/deepseek/v41-flash/chat_template.jinja` fixture is
 from `deepseek-ai/DeepSeek-V4.1-Flash`, revision
-`314113f8a7dadb388215396ba5fbee2c610a04d6`, under the MIT License. Its adjacent
-`LICENSE` and `metadata.json` preserve the upstream notice and provenance.
+`314113f8a7dadb388215396ba5fbee2c610a04d6`. The fixture at
+`tests/fixtures/deepseek/v41-flash-1017/chat_template.jinja` is from
+`deepseek-ai/DeepSeek-V4.1-Flash-1017`, revision
+`08c8657f02291e11b6f6b63e0e16014f8e748518`. Both are under the MIT License.
+Their adjacent `LICENSE` and `metadata.json` files preserve the upstream
+notices and provenance.
 
 The optional DeepSeek gateway image installs `deepseek-recipe` 0.2.0 as an
 output-only CPU parser, under the MIT License, Copyright (c) 2026 DeepSeek.

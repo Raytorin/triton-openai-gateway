@@ -52,6 +52,7 @@ from .prompt import (
     completion_reached_token_limit,
     fit_conversation_to_context,
     oldest_removable_turn,
+    has_tool_history,
     has_tool_result,
     prompt_token_count,
     selected_tools,
@@ -230,8 +231,9 @@ async def _generate_context_summary(
     summary_tokenizer, summary_model_path = await registry.get_tokenizer_async(
         summary_model
     )
+    backend = registry.get_backend(summary_model)
     summary_reasoning = await run_cpu(load_reasoning_settings,
-        summary_model_path, tokenizer=summary_tokenizer, force_disable=True)
+        summary_model_path, tokenizer=summary_tokenizer, backend=backend, force_disable=True)
     summary_tokenizer = RequestTokenizer(summary_tokenizer, summary_reasoning.template_kwargs,
         strict=summary_reasoning.requires_template_kwargs,
         chat_template=summary_reasoning.resolved_chat_template)
@@ -257,7 +259,6 @@ async def _generate_context_summary(
         "max_tokens": settings.summary_max_tokens,
         "temperature": settings.summary_temperature,
     }
-    backend = registry.get_backend(summary_model)
     try:
         if backend == "vllm_deepseek":
             from .deepseek import generate as generate_deepseek
@@ -370,11 +371,13 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
         include_reasoning=request.include_reasoning,
         force_disable=structured_response,
         tokenizer=tokenizer,
+        backend=backend,
         enable_thinking=controls.enable_thinking if controls is not None else None,
         preserve_thinking=controls.preserve_thinking if controls is not None else None,
         reasoning_effort=request.reasoning_effort,
         thinking_token_budget=request.thinking_token_budget,
         tools=tools,
+        has_tool_history=has_tool_history(request.messages),
     )
     tokenizer = RequestTokenizer(tokenizer, reasoning_settings.template_kwargs,
         strict=reasoning_settings.requires_template_kwargs,
@@ -510,7 +513,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
             # Preprocessing may generate summaries of media. Those auxiliary
             # calls must not inherit the main request's thinking overrides.
             media_reasoning = await run_cpu(load_reasoning_settings,
-                model_path, tokenizer=shared_tokenizer, force_disable=True)
+                model_path, tokenizer=shared_tokenizer, backend=backend, force_disable=True)
             media_tokenizer = RequestTokenizer(shared_tokenizer, media_reasoning.template_kwargs,
                 strict=media_reasoning.requires_template_kwargs,
                 chat_template=media_reasoning.resolved_chat_template)

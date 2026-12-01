@@ -152,7 +152,7 @@ def _render_case(tokenizer: Any, case: dict[str, Any], model_root: Path,
                  effort_map: dict[str, str] | None = None) -> str:
     from fastapi import HTTPException
     from .deepseek import template_capabilities, validate_request
-    from .prompt import RequestTokenizer, build_conversation, render_chat_prompt, selected_tools
+    from .prompt import RequestTokenizer, build_conversation, has_tool_history, render_chat_prompt, selected_tools
     from .schemas import ChatCompletionRequest
     from .reasoning import resolve_reasoning_effort
 
@@ -169,11 +169,14 @@ def _render_case(tokenizer: Any, case: dict[str, Any], model_root: Path,
             raise ValueError('token reference cases must explicitly select enable_thinking')
         thinking = controls.enable_thinking
         tools = selected_tools(request.tools, request.tool_choice)
-        capabilities = template_capabilities(model_root, tokenizer, tools=tools)
+        capabilities = template_capabilities(
+            model_root, tokenizer, tools=tools, has_tool_history=has_tool_history(request.messages),
+            effort_targets=tuple((effort_map or {}).values()))
         native_effort = resolve_reasoning_effort(request.reasoning_effort, capabilities.efforts, effort_map)
         if controls.preserve_thinking is not None and not capabilities.preserves_thinking:
             raise ValueError('DeepSeek template does not support preserve_thinking')
-        if request.reasoning_effort is not None and not thinking:
+        if (request.reasoning_effort is not None and not thinking
+                and not (native_effort == 'none' and capabilities.none_disables_thinking)):
             raise ValueError('invalid DeepSeek reasoning_effort in token reference')
         if request.response_format is not None and request.response_format.type != 'text' and thinking:
             raise ValueError('structured output cannot enable thinking')

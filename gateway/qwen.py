@@ -30,6 +30,7 @@ class TemplateCapabilities:
     has_think_tags: bool = False
     thinking_tag: str | None = None
     prefills_thinking: bool = False
+    none_disables_thinking: bool = False
 
 
 _CACHE: OrderedDict[tuple[str, type, bool, str, tuple[str, ...]], TemplateCapabilities] = OrderedDict()
@@ -72,12 +73,7 @@ def _probe_template(
 ) -> TemplateCapabilities:
     try:
         from jinja2 import meta, nodes
-        from jinja2.sandbox import ImmutableSandboxedEnvironment
-
-        environment = ImmutableSandboxedEnvironment(
-            trim_blocks=True, lstrip_blocks=True, extensions=['jinja2.ext.loopcontrols']
-        )
-        environment.globals['raise_exception'] = _raise_template_error
+        environment = _template_environment()
         tree = environment.parse(source)
         variables = meta.find_undeclared_variables(tree)
         literals = [node.value for node in tree.find_all(nodes.Const) if isinstance(node.value, str)]
@@ -193,6 +189,16 @@ def _thinking_prefix(rendered: str | None) -> bool | None:
     opening = max(rendered.rfind('<think>'), rendered.rfind('<thinking>'))
     closing = max(rendered.rfind('</think>'), rendered.rfind('</thinking>'))
     return opening > closing if opening >= 0 else False
+
+
+def _template_environment():
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+    environment = ImmutableSandboxedEnvironment(
+        trim_blocks=True, lstrip_blocks=True, extensions=['jinja2.ext.loopcontrols']
+    )
+    environment.globals['raise_exception'] = _raise_template_error
+    return environment
 
 
 def chat_template_accepts_keyword(method: Any, keyword: str) -> bool:

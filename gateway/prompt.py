@@ -138,6 +138,13 @@ def has_tool_result(conversation: list[dict[str, Any]]) -> bool:
     return any(message.get("role") in {"tool", "function"} for message in conversation)
 
 
+def has_tool_history(messages: list[ChatMessage]) -> bool:
+    return any(message.role in {"tool", "function"}
+               or (message.role == "assistant" and (message.model_extra or {}).get("tool_calls")
+                   and not _is_client_error_content(normalize_message_content(message.content)))
+               for message in messages)
+
+
 def add_system_instruction(
     conversation: list[dict[str, Any]],
     instruction: str | None,

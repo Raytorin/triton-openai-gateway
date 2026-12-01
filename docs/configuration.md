@@ -443,8 +443,7 @@ revealed by `include_reasoning: true`. Under `separate`, a supporting switchable
 Qwen template accepts both thinking and non-thinking requests for the same
 loaded model. Request controls never change shared model/tokenizer state.
 
-Capabilities are validated against the actual resolved chat template's
-fingerprint and profile, not just the model name. A fixed non-thinking template
+Capabilities are determined by probing the selected chat template. A fixed non-thinking template
 accepts `false` and rejects `true`; a fixed thinking template accepts `true`
 when server policy permits it and rejects `false`. Unknown keys or invalid
 subfield types in `chat_template_kwargs` fail with HTTP 422; an unsupported
@@ -473,6 +472,18 @@ Malformed configuration or an unsupported configured target is a server
 configuration error (500); an unsupported unmapped client value remains 400.
 Omitting effort keeps the template default. Mapped effort still requires
 thinking and cannot be combined with constrained JSON output.
+
+The gateway identifies the DeepSeek V4.1 profile from the backend or model
+metadata. It probes the template's thinking prefix, and checks DSML only when
+the request uses tools or includes tool history. Compatible revisions are
+picked up with the model's tokenizer. The offline token validator still checks artifact hashes
+against the selected reference.
+
+With the official DeepSeek-V4.1-Flash-1017 template (revision `08c8657`),
+`minimal` and `low` render effort 50, `medium`, `high` and `xhigh` render 75,
+and `max` renders 100. `none` turns thinking off unless
+`chat_template_kwargs.enable_thinking` explicitly enables it and server policy
+allows it. The earlier DeepSeek-V4.1-Flash template still renders `medium` as 62.
 
 Responses accepts `reasoning.effort` and applies the same model-specific policy
 as Chat's `reasoning_effort`. Chat sampling also accepts `top_k` (`-1` or a positive integer) and
