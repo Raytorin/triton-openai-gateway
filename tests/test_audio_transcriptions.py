@@ -16,6 +16,21 @@ from gateway.app import app
 PATH = "/v1/audio/transcriptions"
 MODEL = "openai/whisper-large"
 UPLOAD = ("clip.wav", b"audio recording", "audio/wav")
+SEGMENT = {
+    "text": "Hello world!",
+    "start": 0.125,
+    "end": 1.5,
+    "seek": 8,
+    "tokens": [50364, 2425, 1002, 0, 50439],
+    "temperature": 0.25,
+    "avg_logprob": -0.35,
+    "compression_ratio": 1.125,
+    "no_speech_prob": 0.012,
+}
+WORDS = [
+    {"word": "Hello", "start": 0.125, "end": 0.85},
+    {"word": "world!", "start": 0.85, "end": 1.5},
+]
 
 
 def test_audio_transcriptions_requires_multipart():
@@ -36,9 +51,16 @@ def audio_client(monkeypatch):
 
     def transcribe(file, profile, **options):
         observed.append((file.read(), profile, options))
+        timestamps = options["timestamps"]
+        segments = (SimpleNamespace(**SEGMENT),) if timestamps in {"segment", "both"} else None
+        words = (
+            tuple(SimpleNamespace(text=item["word"], start=item["start"], end=item["end"]) for item in WORDS)
+            if timestamps in {"word", "both"} else None
+        )
         return SimpleNamespace(
             text="Hello world!", duration=1.6, language="en",
-            chunks=(SimpleNamespace(text="Hello world!", start=0.125, end=1.5),),
+            chunks=words if timestamps == "word" else (SimpleNamespace(text="Hello world!", start=0.125, end=1.5),),
+            segments=segments, words=words,
         )
 
     monkeypatch.setattr(audio_transcriptions, "transcribe", transcribe)
@@ -62,37 +84,68 @@ def test_audio_transcription_reads_upload_and_forwards_controls(audio_client):
     }
 
 
-@pytest.mark.parametrize(("granularity", "expected_field", "expected_chunk"), [
-    (None, "segments", {"id": 0, "text": "Hello world!", "start": 0.125, "end": 1.5}),
-    ("segment", "segments", {"id": 0, "text": "Hello world!", "start": 0.125, "end": 1.5}),
-    ("word", "words", {"word": "Hello world!", "start": 0.125, "end": 1.5}),
+@pytest.mark.parametrize(("granularities", "mode", "timestamps"), [
+    (None, "segment", {"segments": [{"id": 0, **SEGMENT}]}),
+    (["segment"], "segment", {"segments": [{"id": 0, **SEGMENT}]}),
+    (["word"], "word", {"words": WORDS}),
+    (["word", "segment"], "both", {"words": WORDS, "segments": [{"id": 0, **SEGMENT}]}),
+    (["segment", "word"], "both", {"words": WORDS, "segments": [{"id": 0, **SEGMENT}]}),
 ])
-def test_audio_transcription_verbose_uses_actual_timestamps(audio_client, granularity, expected_field, expected_chunk):
+def test_audio_transcription_verbose_uses_backend_timestamps_and_diagnostics(audio_client, granularities, mode, timestamps):
     client, observed = audio_client
     fields = {"model": MODEL, "response_format": "verbose_json"}
-    if granularity:
-        fields["timestamp_granularities[]"] = granularity
+    if granularities is not None:
+        fields["timestamp_granularities[]"] = granularities
     response = client.post(PATH, data=fields, files={"file": UPLOAD})
 
     assert response.status_code == 200
     assert response.json() == {
         "text": "Hello world!", "duration": 1.6, "language": "en",
-        expected_field: [expected_chunk],
+        "usage": {"type": "duration", "seconds": 1.6},
+        **timestamps,
     }
-    assert observed[0][2]["timestamps"] == (granularity or "segment")
+    assert len(observed) == 1 and observed[0][2]["timestamps"] == mode
+
+
+def test_audio_transcription_does_not_invent_segment_diagnostics(audio_client, monkeypatch):
+    client, _ = audio_client
+    monkeypatch.setattr(
+        "gateway.audio_transcriptions.transcribe",
+        lambda *args, **kwargs: SimpleNamespace(
+            text="Hello world!", duration=1.6, language="en",
+            chunks=(SimpleNamespace(text="Hello world!", start=0.125, end=1.5),),
+            segments=None, words=None,
+        ),
+    )
+
+    response = client.post(PATH, data={"model": MODEL, "response_format": "verbose_json"}, files={"file": UPLOAD})
+
+    assert response.status_code == 502
+    assert response.json()["error"]["type"] == "server_error"
+
+
+def test_audio_transcription_openapi_describes_repeated_timestamp_fields():
+    operation = app.openapi()["paths"][PATH]["post"]
+    schema = operation["requestBody"]["content"]["multipart/form-data"]["schema"]
+    granularities = schema["properties"]["timestamp_granularities[]"]
+    assert granularities["type"] == "array"
+    assert set(granularities["items"]["enum"]) == {"segment", "word"}
 
 
 def test_audio_transcription_verbose_accepts_silence_without_detected_language(audio_client, monkeypatch):
     client, _ = audio_client
     monkeypatch.setattr(
         "gateway.audio_transcriptions.transcribe",
-        lambda *args, **kwargs: SimpleNamespace(text="", duration=1.6, language=None, chunks=()),
+        lambda *args, **kwargs: SimpleNamespace(text="", duration=1.6, language=None, chunks=(), segments=(), words=None),
     )
 
     response = client.post(PATH, data={"model": MODEL, "response_format": "verbose_json"}, files={"file": UPLOAD})
 
     assert response.status_code == 200
-    assert response.json() == {"text": "", "duration": 1.6, "language": "unknown", "segments": []}
+    assert response.json() == {
+        "text": "", "duration": 1.6, "language": "unknown", "segments": [],
+        "usage": {"type": "duration", "seconds": 1.6},
+    }
 
 
 @pytest.mark.parametrize(("format_name", "content_type", "text", "timestamps"), [
@@ -122,12 +175,24 @@ def test_audio_transcription_text_and_subtitle_formats(audio_client, format_name
     ({"model": MODEL, "response_format": "diarized_json"}, "response_format"),
     ({"model": MODEL, "include[]": "logprobs"}, "include[]"),
     ({"model": MODEL, "timestamp_granularities[]": "word"}, "timestamp_granularities[]"),
-    ({"model": MODEL, "response_format": "verbose_json", "timestamp_granularities[]": ["word", "segment"]},
+    ({"model": MODEL, "response_format": "verbose_json", "timestamp_granularities[]": ["word", "word"]},
+     "timestamp_granularities[]"),
+    ({"model": MODEL, "response_format": "verbose_json", "timestamp_granularities[]": ["word", "sentence"]},
      "timestamp_granularities[]"),
 ])
 def test_audio_transcription_rejects_invalid_controls_before_dispatch(audio_client, fields, param):
     client, observed = audio_client
     response = client.post(PATH, data=fields, files={"file": UPLOAD})
+
+    assert response.status_code == 400
+    assert response.json()["error"]["param"] == param
+    assert observed == []
+
+
+@pytest.mark.parametrize(("field", "param"), [("prompt", "prompt"), ("language", None)])
+def test_audio_transcription_reports_oversized_prompt_as_bad_parameter(audio_client, field, param):
+    client, observed = audio_client
+    response = client.post(PATH, data={"model": MODEL, field: "x" * 9000}, files={"file": UPLOAD})
 
     assert response.status_code == 400
     assert response.json()["error"]["param"] == param
@@ -278,6 +343,7 @@ def test_audio_transcription_releases_admission_after_backend_returns(audio_clie
 @pytest.mark.parametrize(("param", "message"), [
     ("file", "The upload has no audio"),
     ("language", "The selected model does not support this language"),
+    ("prompt", "Prompt exceeds the maximum supported length of 224 tokens."),
 ])
 def test_audio_transcription_reports_known_backend_input_errors(audio_client, monkeypatch, param, message):
     from gateway import audio_transcriptions

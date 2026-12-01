@@ -36,38 +36,40 @@ def test_transcribe_resamples_audio_and_returns_actual_duration_and_word_timings
         model = SimpleNamespace(config=SimpleNamespace(_attn_implementation="sdpa"))
         generation_config = SimpleNamespace(is_multilingual=True, lang_to_id={"<|en|>": 1}, alignment_heads=[[0, 0]])
 
-        def __call__(self, audio, **kwargs):
-            assert audio.shape == (16000,)
-            assert audio.dtype == np.float32
-            assert np.all(np.isfinite(audio))
-            assert kwargs["return_timestamps"] == "word"
-            assert kwargs["return_language"]
-            assert kwargs["generate_kwargs"] == {"task": "transcribe", "temperature": 0.0, "do_sample": False}
-            self.model.config._attn_implementation = "eager"
-            return {
-                "text": " Hello world. ",
-                "chunks": [
-                    {"text": " Hello", "timestamp": (0.18, 0.41), "language": "english"},
-                    {"text": " world.", "timestamp": (0.47, None)},
-                ],
-            }
-
     pipeline = Whisper()
     monkeypatch.setattr(asr, "get_asr_pipeline", lambda *_: pipeline)
 
+    words = (asr.Timestamp("Hello", 0.18, 0.41), asr.Timestamp("world.", 0.47, 1.0))
+
+    def transcribe_timed(given_pipeline, audio, **kwargs):
+        assert given_pipeline is pipeline
+        assert audio.shape == (16000,)
+        assert audio.dtype == np.float32
+        assert np.all(np.isfinite(audio))
+        assert kwargs == {
+            "timestamps": "word", "duration": 1.0,
+            "generate_kwargs": {"task": "transcribe", "temperature": 0.0, "do_sample": False},
+        }
+        return SimpleNamespace(text="Hello world.", language="english", segments=(), words=words)
+
+    monkeypatch.setattr(asr, "transcribe_timed", transcribe_timed, raising=False)
     result = asr.transcribe(wav(), model, language=None, prompt=None, temperature=0.0, timestamps="word")
 
     assert result == asr.Transcript(
         text="Hello world.",
         duration=1.0,
         language="english",
-        chunks=(asr.Timestamp("Hello", 0.18, 0.41), asr.Timestamp("world.", 0.47, 1.0)),
+        chunks=words,
+        words=words,
     )
     assert pipeline.model.config._attn_implementation == "sdpa"
 
 
 def test_transcribe_forwards_language_prompt_sampling_and_chunk_settings(monkeypatch, model):
     class PromptTensor:
+        def numel(self):
+            return 5
+
         def to(self, device):
             assert device == "cpu"
             return "on ASR device"
@@ -75,6 +77,7 @@ def test_transcribe_forwards_language_prompt_sampling_and_chunk_settings(monkeyp
     class Whisper:
         type = "seq2seq_whisper"
         device = "cpu"
+        model = SimpleNamespace(config=SimpleNamespace(max_target_positions=448))
         generation_config = SimpleNamespace(is_multilingual=True, lang_to_id={"<|en|>": 1})
 
         def __init__(self):
@@ -102,6 +105,146 @@ def test_transcribe_forwards_language_prompt_sampling_and_chunk_settings(monkeyp
 
     assert result.text == "A transcript"
     assert result.chunks == ()
+
+
+@pytest.mark.parametrize(("context_limit", "count", "limit"), [(448, 225, 224), (300, 151, 150), (448, 700, 224)])
+def test_long_prompt_is_rejected_before_inference(monkeypatch, model, context_limit, count, limit):
+    class Whisper:
+        type = "seq2seq_whisper"
+        device = "cpu"
+        generation_config = SimpleNamespace(is_multilingual=False)
+        model = SimpleNamespace(config=SimpleNamespace(max_target_positions=context_limit))
+        tokenizer = SimpleNamespace(
+            get_prompt_ids=lambda *_args, **_kw: SimpleNamespace(numel=lambda: count + 1, to=lambda _device: "ids"),
+        )
+
+        def __call__(self, *_args, **_kw):
+            pytest.fail("the gateway called Whisper with a prompt above its token limit")
+
+    monkeypatch.setattr(asr, "get_asr_pipeline", lambda *_: Whisper())
+
+    with pytest.raises(asr.AudioOptionError, match=rf"{limit} tokens") as error:
+        asr.transcribe(wav(), model, language=None, prompt="Test prompt", temperature=0, timestamps=None)
+
+    assert error.value.param == "prompt"
+
+
+def test_224_content_tokens_are_allowed_without_counting_whisper_special_token(monkeypatch, model):
+    class Whisper:
+        type = "seq2seq_whisper"
+        device = "cpu"
+        generation_config = SimpleNamespace(is_multilingual=False)
+        model = SimpleNamespace(config=SimpleNamespace(max_target_positions=448))
+        tokenizer = SimpleNamespace(
+            get_prompt_ids=lambda *_args, **_kw: SimpleNamespace(numel=lambda: 225, to=lambda _device: "ids"),
+        )
+
+        def __call__(self, *_args, **kwargs):
+            assert kwargs["generate_kwargs"]["prompt_ids"] == "ids"
+            return {"text": "Transcript"}
+
+    monkeypatch.setattr(asr, "get_asr_pipeline", lambda *_: Whisper())
+    assert asr.transcribe(wav(), model, language=None, prompt="Test prompt", temperature=0, timestamps=None).text
+
+
+@pytest.mark.parametrize("timestamps", [None, "both"])
+@pytest.mark.parametrize("exceeds_capacity", [False, True])
+def test_only_decoder_prompt_capacity_errors_become_invalid_prompt_errors(
+    monkeypatch, model, timestamps, exceeds_capacity,
+):
+    problem = ValueError(
+        "The combined length of decoder_input_ids and max_new_tokens exceeds max_target_positions"
+        if exceeds_capacity else "Unrelated decoder error",
+    )
+
+    def fail(*_args, **_kwargs):
+        raise problem
+
+    class Whisper:
+        type = "seq2seq_whisper"
+        device = "cpu"
+        generation_config = SimpleNamespace(is_multilingual=False, alignment_heads=[[0, 0]])
+        model = SimpleNamespace(config=SimpleNamespace(max_target_positions=448))
+        tokenizer = SimpleNamespace(
+            get_prompt_ids=lambda *_args, **_kw: SimpleNamespace(numel=lambda: 81, to=lambda _device: "ids"),
+        )
+
+        __call__ = staticmethod(fail)
+
+    monkeypatch.setattr(asr, "get_asr_pipeline", lambda *_: Whisper())
+    monkeypatch.setattr(asr, "transcribe_timed", fail)
+
+    with pytest.raises(asr.AudioOptionError if exceeds_capacity else ValueError) as error:
+        asr.transcribe(wav(), model, language=None, prompt="Prompt", temperature=0, timestamps=timestamps)
+
+    if exceeds_capacity:
+        assert error.value.param == "prompt"
+    else:
+        assert error.value is problem
+
+
+def test_native_word_alignment_does_not_add_a_language_token_to_timed_tokens():
+    from gateway.whisper_generation import _assemble_transcription
+
+    class Tokenizer:
+        all_special_ids = [50257, 50258, 50265]
+
+        def decode(self, ids, *, skip_special_tokens):
+            assert skip_special_tokens
+            return "".join({11: " Hello", 21: " world."}[value] for value in ids)
+
+    def collate(tokenizer, tokens, timings, language, _return_language):
+        assert language == "russian"
+        assert tokens == [11, 21]
+        assert len(tokens) == len(timings)
+        return [{"text": tokenizer.decode([id], skip_special_tokens=True), "timestamp": span}
+                for id, span in zip(tokens, timings, strict=True)]
+
+    native = [{
+        "tokens": np.array([50364, 11, 21, 50373]), "start": 0.0, "end": 30.0,
+        "token_timestamps": np.array([0.18, 0.41, 0.84, 1.0]),
+        "result": {"diagnostics": (12, 0.25, -0.35, 0.6, 0.01)},
+    }]
+    result = _assemble_transcription(Tokenizer(), native, "russian", 1.0, 50364, "both", collate)
+
+    assert result.text == "Hello world."
+    assert result.language == "russian"
+    assert result.words == (asr.Timestamp("Hello", 0.18, 0.41), asr.Timestamp("world.", 0.41, 0.84))
+    assert result.segments == (asr.TranscriptionSegment("Hello world.", 0.0, 1.0, 12,
+                                                        (50364, 11, 21, 50373), 0.25, -0.35, 0.6, 0.01),)
+
+
+def test_transcript_decodes_utf8_split_between_modeled_segments():
+    from gateway.whisper_generation import _assemble_transcription
+
+    def decode(ids, *, skip_special_tokens):
+        parts = {13125: b"\xf0\x9f\x98", 225: b"\x83"}
+        return b"".join(parts[value] for value in ids).decode("utf-8", errors="replace")
+
+    tokenizer = SimpleNamespace(all_special_ids=[], decode=decode)
+    native = [
+        {"tokens": np.array([value]), "start": second / 2, "end": (second + 1) / 2,
+         "result": {"diagnostics": (0, 0.0, -0.2, 0.8, 0.01)}}
+        for second, value in enumerate([13125, 225])
+    ]
+    result = _assemble_transcription(tokenizer, native, "english", 1.0, 50364, "segment", None)
+
+    assert result.text == "😃"
+    assert [segment.tokens for segment in result.segments] == [(13125,), (225,)]
+
+
+def test_word_without_timestamp_prefix_uses_same_precision_for_both_bounds():
+    from gateway.whisper_generation import _assemble_transcription
+
+    def collate(_tokenizer, _tokens, timings, _language, _return_language):
+        return [{"text": "speech", "timestamp": timings[0]}]
+
+    native = [{"tokens": np.array([42]), "start": np.float32(0.18), "end": 1.0,
+               "token_timestamps": np.array([0.18], dtype=np.float32)}]
+    tokenizer = SimpleNamespace(all_special_ids=[], decode=lambda tokens, **_kw: "speech")
+    result = _assemble_transcription(tokenizer, native, "english", 1.0, 50364, "word", collate)
+
+    assert result.words == (asr.Timestamp("speech", 0.18, 0.18),)
 
 
 @pytest.mark.parametrize("upload", [BytesIO(b"invalid audio"), wav(0)])

@@ -7,12 +7,12 @@ from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from io import BytesIO
-from math import isfinite
 import threading
-from typing import TYPE_CHECKING, Any, BinaryIO, Iterator, Literal
+from typing import TYPE_CHECKING, Any, BinaryIO, Iterator
 
 from .cpu_work import checkpoint
 from .settings import logger
+from .whisper_generation import Timestamp, TimestampMode, TranscriptionSegment, transcribe_timed
 
 if TYPE_CHECKING:
     import numpy as np
@@ -41,18 +41,13 @@ class AudioOptionError(ValueError):
 
 
 @dataclass(frozen=True)
-class Timestamp:
-    text: str
-    start: float
-    end: float
-
-
-@dataclass(frozen=True)
 class Transcript:
     text: str
     duration: float
     language: str | None
     chunks: tuple[Timestamp, ...]
+    segments: tuple[TranscriptionSegment, ...] | None = None
+    words: tuple[Timestamp, ...] | None = None
 
 
 @contextmanager
@@ -130,22 +125,6 @@ def _decode_audio(audio_file: BinaryIO) -> np.ndarray:
     return np.frombuffer(samples.getbuffer(), dtype=np.float32)
 
 
-def _timestamp_chunks(chunks: list[dict], duration: float) -> tuple[Timestamp, ...]:
-    timestamps = []
-    for index, chunk in enumerate(chunks):
-        text = chunk.get("text", "").strip()
-        if not text:
-            continue
-        start, end = chunk["timestamp"]
-        if end is None and index == len(chunks) - 1:
-            # Whisper may omit a terminal timestamp when speech ends with the recording.
-            end = duration
-        if start is None or end is None or not (isfinite(start) and isfinite(end) and 0 <= start <= end):
-            raise RuntimeError("ASR model returned invalid timestamps")
-        timestamps.append(Timestamp(text, float(min(start, duration)), float(min(end, duration))))
-    return tuple(timestamps)
-
-
 def transcribe(
     audio_file: BinaryIO,
     model: AudioTranscriptionModel,
@@ -153,33 +132,23 @@ def transcribe(
     language: str | None,
     prompt: str | None,
     temperature: float,
-    timestamps: Literal["segment", "word"] | None,
+    timestamps: TimestampMode | None,
 ) -> Transcript:
     audio = _decode_audio(audio_file)
     duration = audio.size / _SAMPLE_RATE
     with asr_model_lock(model.model, model.device):
-        result, english_only = _run_whisper(audio, model, language, prompt, temperature, timestamps)
-
-    text = result["text"].strip()
-    raw_chunks = result.get("chunks", [])
-    detected_language = "english" if english_only else next(
-        (chunk["language"] for chunk in raw_chunks if chunk.get("language")),
-        language,
-    )
-    chunks = _timestamp_chunks(raw_chunks, duration) if timestamps else ()
-    if timestamps and text and not chunks:
-        raise RuntimeError("ASR model did not return timestamps")
-    return Transcript(text, duration, detected_language, chunks)
+        return _run_whisper(audio, model, duration, language, prompt, temperature, timestamps)
 
 
 def _run_whisper(
     audio: np.ndarray,
     model: AudioTranscriptionModel,
+    duration: float,
     language: str | None,
     prompt: str | None,
     temperature: float,
-    timestamps: Literal["segment", "word"] | None,
-) -> tuple[dict[str, Any], bool]:
+    timestamps: TimestampMode | None,
+) -> Transcript:
     pipeline = get_asr_pipeline(model.model, model.device)
     if pipeline.type != "seq2seq_whisper":
         raise RuntimeError("The configured ASR checkpoint does not implement the Whisper transcription contract")
@@ -200,28 +169,40 @@ def _run_whisper(
             prompt_ids = pipeline.tokenizer.get_prompt_ids(prompt, return_tensors="pt")
         except ValueError as exc:
             raise AudioOptionError("prompt", "The prompt contains unsupported Whisper tokens") from exc
+        limit = min(224, pipeline.model.config.max_target_positions // 2)
+        # The Whisper tokenizer inserts its previous-context start marker.
+        if prompt_ids.numel() - 1 > limit:
+            raise AudioOptionError("prompt", f"Whisper prompts support at most {limit} tokens")
         generate_kwargs["prompt_ids"] = prompt_ids.to(pipeline.device)
-    if timestamps == "word" and getattr(config, "alignment_heads", None) is None:
+
+    if timestamps in {"word", "both"} and getattr(config, "alignment_heads", None) is None:
         raise AudioOptionError("timestamp_granularities[]", "The selected model does not support word timestamps")
 
-    options: dict[str, Any] = {}
-    if timestamps and not english_only:
-        options["return_language"] = True
-    # Transformers switches to eager attention for word alignment. Restore the
-    # shared checkpoint's configuration before a later request can use it.
-    model_config = pipeline.model.config if timestamps == "word" else None
-    previous_attention = model_config._attn_implementation if model_config is not None else None
-    checkpoint()
     try:
+        if timestamps:
+            timed = transcribe_timed(
+                pipeline, audio, timestamps=timestamps, duration=duration, generate_kwargs=generate_kwargs,
+            )
+            segments = timed.segments if timestamps in {"segment", "both"} else None
+            words = timed.words if timestamps in {"word", "both"} else None
+            chunks = words if timestamps == "word" else segments
+            return Transcript(timed.text, duration, timed.language, chunks or (), segments, words)
+
+        checkpoint()
         result = pipeline(
             audio,
             chunk_length_s=model.chunk_length_s,
             stride_length_s=model.stride_length_s,
-            return_timestamps="word" if timestamps == "word" else timestamps == "segment",
+            return_timestamps=False,
             generate_kwargs=generate_kwargs,
-            **options,
         )
-    finally:
-        if model_config is not None:
-            model_config._attn_implementation = previous_attention
-    return result, english_only
+    except ValueError as exc:
+        # A checkpoint can reserve part of its decoder context for output.
+        # Only translate Transformers' specific prompt/output capacity failure.
+        message = str(exc)
+        if prompt and all(piece in message for piece in (
+            "combined length of", "decoder_input_ids", "max_new_tokens", "max_target_positions",
+        )):
+            raise AudioOptionError("prompt", "The prompt exceeds the configured Whisper decoder capacity") from exc
+        raise
+    return Transcript(result["text"].strip(), duration, "english" if english_only else language, ())

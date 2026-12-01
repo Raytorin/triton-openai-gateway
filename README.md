@@ -272,11 +272,14 @@ curl http://localhost:8080/v1/audio/transcriptions \
 ```
 
 The endpoint accepts multipart uploads up to 25 MiB and one hour of decoded
-audio. `language`, `prompt` and `temperature` are optional. The default response
-is `{"text":"..."}`. Use `response_format` for text, verbose JSON with timestamps,
-or SRT/VTT subtitles. For verbose JSON, choose one timestamp granularity,
-`word` or `segment`. Segment entries include `id`, `start`, `end` and `text`.
-The endpoint returns the completed transcription.
+audio. `language`, `prompt` and `temperature` are optional. Prompts accept up
+to 224 Whisper tokens. The default response is `{"text":"..."}`. Use
+`response_format` for text, verbose JSON, or SRT/VTT subtitles. With
+`verbose_json`, request `word` timestamps, `segment` timestamps, or both
+using `timestamp_granularities[]`. The response includes the audio duration
+in `usage.seconds` and decoding diagnostics for each requested segment.
+Timestamped output uses the checkpoint's native audio windows. The profile's
+`chunk_length_s` and `stride_length_s` control transcription without timestamps.
 
 ## Documentation
 

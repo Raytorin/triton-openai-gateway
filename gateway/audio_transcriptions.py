@@ -47,6 +47,16 @@ class AudioTranscriptionError(HTTPException):
 
 
 class _AudioMultipartParser(MultiPartParser):
+    def on_part_data(self, data: bytes, start: int, end: int) -> None:
+        try:
+            super().on_part_data(data, start, end)
+        except MultiPartException as exc:
+            if self._current_part.field_name == "prompt" and self._current_part.file is None:
+                raise AudioTranscriptionError(
+                    f"Prompt exceeds the upload limit of {self.max_part_size} bytes.", param="prompt",
+                ) from exc
+            raise
+
     def on_end(self) -> None:
         self.complete = True
 
@@ -96,14 +106,21 @@ def _temperature(form: FormData) -> float:
     return temperature
 
 
-def _timestamp_mode(form: FormData, response_format: str) -> Literal["segment", "word"] | None:
-    granularity = _field(form, TIMESTAMPS_FIELD)
-    if granularity is not None:
+def _timestamp_mode(form: FormData, response_format: str) -> Literal["segment", "word", "both"] | None:
+    granularities = form.getlist(TIMESTAMPS_FIELD)
+    if granularities:
         if response_format != "verbose_json":
             raise AudioTranscriptionError("Timestamps require response_format=verbose_json.", param=TIMESTAMPS_FIELD)
-        if granularity not in GRANULARITIES:
-            raise AudioTranscriptionError("Choose word or segment timestamps.", param=TIMESTAMPS_FIELD)
-        return "word" if granularity == "word" else "segment"
+        if (
+            any(value not in GRANULARITIES for value in granularities)
+            or len(set(granularities)) != len(granularities)
+        ):
+            raise AudioTranscriptionError(
+                "Choose word timestamps, segment timestamps, or both once each.", param=TIMESTAMPS_FIELD,
+            )
+        if len(granularities) == 2:
+            return "both"
+        return "word" if granularities[0] == "word" else "segment"
     if response_format in {"verbose_json", "srt", "vtt"}:
         return "segment"
     return None
@@ -120,7 +137,8 @@ def _subtitle_response(transcript: Transcript, response_format: str) -> PlainTex
     vtt = response_format == "vtt"
     separator = "." if vtt else ","
     cues = []
-    for chunk in transcript.chunks:
+    segments = transcript.segments if transcript.segments is not None else transcript.chunks
+    for chunk in segments:
         text = chunk.text.strip()
         if not text:
             continue
@@ -143,15 +161,39 @@ def _transcript_response(transcript: Transcript, response_format: str, timestamp
     if response_format == "verbose_json":
         if not transcript.language and transcript.text:
             raise AudioTranscriptionError("The audio model did not return a language.", status_code=502)
-        result.update(duration=transcript.duration, language=transcript.language or "unknown")
-        if timestamps == "word":
+        result.update(
+            duration=transcript.duration,
+            language=transcript.language or "unknown",
+            usage={"type": "duration", "seconds": transcript.duration},
+        )
+        if timestamps in {"word", "both"}:
+            words = transcript.words
+            if words is None and timestamps == "word":
+                words = transcript.chunks
+            if words is None:
+                raise AudioTranscriptionError("The audio model did not return word timestamps.", status_code=502)
             result["words"] = [
-                {"word": chunk.text, "start": chunk.start, "end": chunk.end} for chunk in transcript.chunks
+                {"word": word.text, "start": word.start, "end": word.end} for word in words
             ]
-        else:
+        if timestamps in {"segment", "both"}:
+            if transcript.segments is None:
+                raise AudioTranscriptionError(
+                    "The audio model did not return segment timestamps and diagnostics.", status_code=502,
+                )
             result["segments"] = [
-                {"id": index, "text": chunk.text, "start": chunk.start, "end": chunk.end}
-                for index, chunk in enumerate(transcript.chunks)
+                {
+                    "id": index,
+                    "text": segment.text,
+                    "start": segment.start,
+                    "end": segment.end,
+                    "seek": segment.seek,
+                    "tokens": segment.tokens,
+                    "temperature": segment.temperature,
+                    "avg_logprob": segment.avg_logprob,
+                    "compression_ratio": segment.compression_ratio,
+                    "no_speech_prob": segment.no_speech_prob,
+                }
+                for index, segment in enumerate(transcript.segments)
             ]
     return JSONResponse(result)
 
@@ -169,7 +211,11 @@ def _transcript_response(transcript: Transcript, response_format: str, timestamp
             "prompt": {"type": "string"},
             "temperature": {"type": "number", "minimum": 0, "maximum": 1, "default": 0},
             "response_format": {"type": "string", "enum": list(FORMATS), "default": "json"},
-            TIMESTAMPS_FIELD: {"type": "string", "enum": list(GRANULARITIES)},
+            TIMESTAMPS_FIELD: {
+                "type": "array", "items": {"type": "string", "enum": list(GRANULARITIES)},
+                "minItems": 1, "maxItems": 2, "uniqueItems": True,
+                "description": "One or both with verbose_json. Defaults to segment for verbose_json.",
+            },
             "stream": {"type": "boolean", "enum": [False], "default": False},
         },
     }}}}},

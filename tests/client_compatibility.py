@@ -22,10 +22,11 @@ sys.path.insert(0, str(ROOT))
 
 def serve():
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from types import SimpleNamespace
     from unittest.mock import AsyncMock, patch
     from fastapi.testclient import TestClient
     from gateway.app import app
-    from gateway.asr import Timestamp, Transcript
+    from gateway.asr import AudioOptionError, Timestamp
     from gateway.audio_models import AUDIO_TRANSCRIPTIONS_PATH
     from gateway.generation_types import GenerationResult, GenerationStream, GenerationEvent
 
@@ -208,9 +209,19 @@ def serve():
     def audio_response(body, content_type):
         def transcribe(file, profile, *, language, prompt, temperature, timestamps):
             assert file.read() == b"sample audio"
-            text = "Sample audio."
-            chunks = (Timestamp("Sample", 0.05, 0.45),) if timestamps == "word" else ()
-            return Transcript(text, 0.8, language or "english", chunks)
+            if prompt and len(prompt.split()) > 224:
+                raise AudioOptionError("prompt", "The Whisper prompt exceeds the 224-token limit.")
+            words = (Timestamp("Sample", 0.05, 0.45),) if timestamps in {"word", "both"} else ()
+            segments = ()
+            if timestamps in {"segment", "both"}:
+                segments = (SimpleNamespace(
+                    text="Sample audio.", start=0.05, end=0.75, seek=0, tokens=(4403, 659),
+                    temperature=0.0, avg_logprob=-0.3, compression_ratio=0.5, no_speech_prob=0.02,
+                ),)
+            return SimpleNamespace(
+                text="Sample audio.", duration=0.8, language=language or "english",
+                chunks=words, words=words, segments=segments,
+            )
 
         models = '{"audio-fixture":{"model":"fixture-whisper"}}'
         with (
@@ -583,11 +594,31 @@ def check_clients(url):
     )
     assert transcription.text == "Sample audio." and transcription.language == "english"
     assert transcription.words[0].word == "Sample" and transcription.words[0].end == 0.45
+    with openai.OpenAI(
+        base_url=url+"/v1", api_key="fixture", max_retries=0, _strict_response_validation=True,
+    ) as strict:
+        combined_audio = strict.audio.transcriptions.create(
+            model="audio-fixture", file=sample, response_format="verbose_json",
+            timestamp_granularities=["segment", "word"],
+        )
+        assert combined_audio.words[0].end == 0.45
+        segment = combined_audio.segments[0]
+        assert segment.tokens == [4403, 659] and segment.avg_logprob == -0.3
+        assert segment.no_speech_prob == 0.02 and segment.seek == 0
+        assert combined_audio.usage.seconds == 0.8
+        try:
+            strict.audio.transcriptions.create(model="audio-fixture", file=sample, prompt="sample " * 225)
+        except openai.BadRequestError as exc:
+            assert exc.status_code == 400 and exc.param == "prompt"
+        else:
+            raise AssertionError("The OpenAI SDK accepted an oversized Whisper prompt")
     lite_audio = litellm.transcription(
         model="openai/audio-fixture", file=sample, api_base=url+"/v1", api_key="fixture", max_retries=0,
+        response_format="verbose_json", timestamp_granularities=["word", "segment"],
     )
-    assert lite_audio.text == "Sample audio.", lite_audio
-    print("openai/litellm: multipart audio transcription and SDK word timestamps passed")
+    assert lite_audio.text == "Sample audio." and lite_audio.words and lite_audio.segments, lite_audio
+    assert lite_audio.model_dump()["usage"]["seconds"] == 0.8
+    print("openai/litellm: multipart audio, combined timestamps, strict segment fields and prompt errors passed")
     captured = httpx.get(url+"/captured").json()
     print(json.dumps({"openai": version("openai"), "litellm": version("litellm"),
         "requests": len(captured), "routes": ["/v1/responses", "/v1/chat/completions", "/v1/audio/transcriptions"],
