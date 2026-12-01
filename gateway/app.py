@@ -11,7 +11,6 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Response, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import __author__, __repository__, __version__
@@ -142,7 +141,7 @@ async def log_request_validation_exception(_request, exc: RequestValidationError
     return JSONResponse(
         status_code=400 if _request.url.path in {"/responses", "/v1/responses"} else 422,
         content=({"error": {"message": "; ".join(str(e["msg"]) for e in diagnostics), "type": "invalid_request_error", "param": None, "code": None}}
-                 if _request.url.path in {"/responses", "/v1/responses"} else {"detail": jsonable_encoder(exc.errors())}),
+                 if _request.url.path in {"/responses", "/v1/responses"} else {"detail": diagnostics}),
     )
 
 

@@ -58,6 +58,32 @@ def test_chat_sampling_keeps_every_caller_stop_and_frequency_penalty():
     assert sampling["frequency_penalty"] == 0.5
 
 
+@pytest.mark.parametrize("route, body, field", [
+    ("/v1/chat/completions", '{"model":"fixture","messages":[],"temperature":1e999}', "temperature"),
+    ("/v1/embeddings", '{"model":"fixture","input":[1e999]}', "input"),
+])
+def test_request_validation_does_not_echo_nonfinite_numbers(route, body, field):
+    response = TestClient(api.app, raise_server_exceptions=False).post(
+        route, content=body, headers={"content-type": "application/json"},
+    )
+
+    assert response.status_code == 422
+    errors = response.json()["detail"]
+    assert errors
+    assert all(error["loc"][:2] == ["body", field] for error in errors)
+    assert all(error.keys() == {"type", "loc", "msg"} for error in errors)
+
+
+def test_responses_nonfinite_validation_keeps_bad_request_envelope():
+    response = TestClient(api.app, raise_server_exceptions=False).post(
+        "/v1/responses", content='{"model":"fixture","input":"hello","temperature":1e999}',
+        headers={"content-type": "application/json"},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+
+
 @pytest.mark.parametrize("bad_input", ["", ["ok", ""], [True], [[1], []], [-1]])
 def test_invalid_embedding_input_is_rejected_before_backend(bad_input):
     with pytest.raises(ValueError, match="input"):

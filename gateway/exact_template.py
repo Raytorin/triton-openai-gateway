@@ -13,6 +13,7 @@ from decimal import Decimal
 from functools import lru_cache, wraps
 from inspect import unwrap
 import json
+from math import isfinite
 import struct
 from threading import RLock
 from types import CodeType, FunctionType, MethodType
@@ -281,18 +282,39 @@ def _supports_exact_jinja(tokenizer) -> bool:
             and implementation is PreTrainedTokenizerBase.apply_chat_template)
 
 
+def _native_json_numbers(value: Any) -> Any:
+    """Allow a custom renderer to keep its ordinary, lossless JSON inputs."""
+    if isinstance(value, Decimal):
+        if value.is_finite():
+            native = float(value)
+            if isfinite(native) and Decimal(json.dumps(native)) == value:
+                return native
+        raise ValueError("Native tokenizer rendering cannot preserve exact tool argument numbers")
+    if isinstance(value, dict):
+        return {key: _native_json_numbers(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_native_json_numbers(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_native_json_numbers(item) for item in value)
+    return value
+
+
 class ExactTemplateRenderer:
     """Render request contexts with bounded, shared, isolated compiled overlays."""
 
     def render(self, tokenizer, conversation, options) -> str:
-        options = dict(options)
-        if options.pop("tokenize", True) is not False:
+        if options.get("tokenize", True) is not False:
             raise ValueError("Exact tool argument rendering requires tokenize=False")
-        for option in ("continue_final_message", "return_assistant_tokens_mask"):
-            if options.pop(option, False):
+        native_controls = ("continue_final_message", "return_assistant_tokens_mask")
+        for option in native_controls:
+            if options.get(option):
                 raise ValueError(f"Exact tool argument rendering does not support {option}")
         if not _supports_exact_jinja(tokenizer):
-            raise ValueError("Native tokenizer rendering has not declared support for exact Jinja tool arguments")
+            return tokenizer.apply_chat_template(
+                _native_json_numbers(conversation), **_native_json_numbers(options),
+            )
+        options = {key: value for key, value in options.items()
+                   if key not in ("tokenize", *native_controls)}
         source = self._source(tokenizer, options.pop("chat_template", None), options.get("tools"))
         template = self._template(tokenizer, source)
         context = {**getattr(tokenizer, "special_tokens_map", {}), **options}

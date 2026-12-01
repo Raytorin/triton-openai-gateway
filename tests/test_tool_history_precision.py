@@ -172,14 +172,32 @@ def test_exact_history_does_not_mutate_shared_template_filters_between_requests(
         shared_filter(Decimal(FRACTION))
 
 
-def test_unsupported_non_jinja_renderer_rejects_exact_numeric_history():
+def test_custom_renderer_keeps_lossless_json_floats_in_tool_history():
+    class CustomTokenizer:
+        def apply_chat_template(self, messages, *, tokenize=False, **kwargs):
+            assert tokenize is False
+            assert kwargs["add_generation_prompt"] is True
+            return json.dumps(messages, ensure_ascii=False, allow_nan=False)
+
+    conversation = history('{"values":[1.25,{"fraction":0.1,"negative_zero":-0.0}],"text":"1.25"}')
+    wrapped = RequestTokenizer(CustomTokenizer(), {})
+    rendered = render_chat_prompt(wrapped, conversation)
+    arguments = json.loads(rendered, parse_float=Decimal)[1]["tool_calls"][0]["function"]["arguments"]
+    original = conversation[1]["tool_calls"][0]["function"]["arguments"]
+    assert arguments == original
+    assert arguments["values"][1]["negative_zero"].is_signed()
+    assert isinstance(original["values"][0], Decimal)
+
+
+@pytest.mark.parametrize("arguments", [ARGUMENTS, '{"value":1e-999}', '{"value":1e999}'])
+def test_unsupported_non_jinja_renderer_rejects_exact_numeric_history(arguments):
     class CustomTokenizer:
         def apply_chat_template(self, conversation, **kwargs):
             return str(conversation)
 
     wrapped = RequestTokenizer(CustomTokenizer(), {})
     with pytest.raises(HTTPException) as error:
-        render_chat_prompt(wrapped, history())
+        render_chat_prompt(wrapped, history(arguments))
     assert error.value.status_code == 400
     assert "exact" in str(error.value.detail).lower()
 
