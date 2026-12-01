@@ -28,6 +28,9 @@ class TemplateCapabilities:
     preserves_thinking: bool = False
     efforts: frozenset[str] = frozenset()
     has_think_tags: bool = False
+    thinking_tag: str | None = None
+    prefills_thinking: bool = False
+    none_disables_thinking: bool = False
 
 
 _CACHE: OrderedDict[tuple[str, type, bool, str, tuple[str, ...]], TemplateCapabilities] = OrderedDict()
@@ -70,12 +73,7 @@ def _probe_template(
 ) -> TemplateCapabilities:
     try:
         from jinja2 import meta, nodes
-        from jinja2.sandbox import ImmutableSandboxedEnvironment
-
-        environment = ImmutableSandboxedEnvironment(
-            trim_blocks=True, lstrip_blocks=True, extensions=['jinja2.ext.loopcontrols']
-        )
-        environment.globals['raise_exception'] = _raise_template_error
+        environment = _template_environment()
         tree = environment.parse(source)
         variables = meta.find_undeclared_variables(tree)
         literals = [node.value for node in tree.find_all(nodes.Const) if isinstance(node.value, str)]
@@ -138,6 +136,21 @@ def _probe_template(
           and on_state is False and off_state is False and (qwen_profile or has_tags)):
         thinking = 'off'
 
+    # Native budget boundaries must come from active rendered generation, never
+    # Jinja comments or literals used only by another branch of the template.
+    thinking_tag = None
+    prefills_thinking = False
+    tags = (("<think>", "</think>"), ("<thinking>", "</thinking>"))
+    if thinking in {"switch", "on"} and on_state is True:
+        thinking_tag = max((opening for opening, _ in tags), key=on_prefix.rfind)
+        prefills_thinking = True
+    elif thinking == "switch" and empty_block_off:
+        candidates = [opening for opening, closing in tags
+            if off_prefix.rfind(opening) >= 0
+            and off_prefix.rfind(closing) > off_prefix.rfind(opening)]
+        if candidates:
+            thinking_tag = max(candidates, key=off_prefix.rfind)
+
     efforts: set[str] = set()
     if 'reasoning_effort' in variables:
         values = {value: render(enable_thinking=True, reasoning_effort=value)
@@ -157,6 +170,8 @@ def _probe_template(
         preserves_thinking='preserve_thinking' in variables,
         efforts=frozenset(efforts),
         has_think_tags=has_tags,
+        thinking_tag=thinking_tag,
+        prefills_thinking=prefills_thinking,
     )
 
 
@@ -174,6 +189,16 @@ def _thinking_prefix(rendered: str | None) -> bool | None:
     opening = max(rendered.rfind('<think>'), rendered.rfind('<thinking>'))
     closing = max(rendered.rfind('</think>'), rendered.rfind('</thinking>'))
     return opening > closing if opening >= 0 else False
+
+
+def _template_environment():
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+    environment = ImmutableSandboxedEnvironment(
+        trim_blocks=True, lstrip_blocks=True, extensions=['jinja2.ext.loopcontrols']
+    )
+    environment.globals['raise_exception'] = _raise_template_error
+    return environment
 
 
 def chat_template_accepts_keyword(method: Any, keyword: str) -> bool:

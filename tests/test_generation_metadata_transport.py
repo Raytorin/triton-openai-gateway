@@ -203,7 +203,10 @@ async def test_tool_stream_retains_metadata_through_parser(reason, expected):
     raw = '<tool_call>{"name":"weather","arguments":{"city":"London"}}</tool_call>'
     generated = GenerationOutput(raw, decode_generation_metadata(envelope(7, reason)))
     tools = [{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}]
-    with patch.object(tc, "call_triton_multimodal", AsyncMock(return_value=generated)):
+    async def backend_deltas(*args, **kwargs):
+        yield generated
+
+    with patch.object(tc, "stream_triton_text_deltas", backend_deltas):
         events = [x async for x in tc.stream_tool_aware_multimodal_response(
             chat_request(), FakeTokenizer(), "prompt", {"max_tokens": 2}, [], tools)]
     last = parse_sse(events)[-1]
@@ -235,7 +238,10 @@ async def test_chat_http_boundary_exposes_true_finish_or_typed_error(tmp_path, s
         if stream:
             assert response.status_code == 200
             payloads = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
-            assert any(p.get("error", {}).get("code") == 502 for p in payloads)
+            assert payloads[-1]["error"] == {
+                "message": "Generation failed", "type": "server_error",
+                "param": None, "code": "server_error",
+            }
             assert not any(c.get("finish_reason") for p in payloads for c in p.get("choices", []))
         else:
             assert response.status_code == 502

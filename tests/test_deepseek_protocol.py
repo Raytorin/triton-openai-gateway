@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Raytorin
 # SPDX-License-Identifier: Apache-2.0
-"""Pinned-template HTTP tests; only the remote gRPC engine is replaced."""
+"""HTTP tests using pinned Jinja, the production parser, and simulated inference."""
 import asyncio
 from contextlib import ExitStack
 import json
@@ -20,7 +20,8 @@ from gateway.reasoning import load_reasoning_settings
 from gateway.registry import ModelRegistry
 import gateway.triton_client as tc
 
-FIXTURE = Path(__file__).parent / 'fixtures' / 'deepseek' / 'v41-flash'
+FIXTURE = Path(__file__).parent / 'fixtures' / 'deepseek'
+TEMPLATE_VARIANTS = ['v41-flash', 'v41-flash-1017']
 TOOLS = [{'type': 'function', 'function': {'name': 'typed', 'parameters': {
     'type': 'object', 'properties': {'s': {'type': 'string'}, 'n': {'type': 'number'},
     'b': {'type': 'boolean'}, 'a': {'type': 'array'}, 'o': {'type': 'object'}, 'z': {'type': 'null'}}}}}]
@@ -36,15 +37,19 @@ ARGUMENTS = {'s': 'hello "world"\nline', 'n': 12.5, 'b': True, 'a': [1, False], 
 
 
 class Tokenizer:
-    def __init__(self):
-        self.chat_template = (FIXTURE / 'chat_template.jinja').read_text()
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
+    def __init__(self, template_variant='v41-flash'):
+        self.env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
             extensions=['jinja2.ext.loopcontrols'])
-        env.filters['tojson'] = lambda value, **kwargs: json.dumps(value, ensure_ascii=False, **kwargs)
+        self.env.filters['tojson'] = lambda value, **kwargs: json.dumps(value, ensure_ascii=False, **kwargs)
         def fail(message):
             raise ValueError(message)
-        env.globals['raise_exception'] = fail
-        self.template = env.from_string(self.chat_template)
+        self.env.globals['raise_exception'] = fail
+        self.env.globals['bos_token'] = '<｜begin▁of▁sentence｜>'
+        self.set_template((FIXTURE / template_variant / 'chat_template.jinja').read_text())
+
+    def set_template(self, source):
+        self.chat_template = source
+        self.template = self.env.from_string(source)
 
     def apply_chat_template(self, messages, *, tokenize=False, add_generation_prompt=True, **kwargs):
         assert not tokenize
@@ -63,9 +68,11 @@ def anyio_backend():
 
 
 @pytest.fixture
-def endpoint(tmp_path):
-    tokenizer = Tokenizer()
-    (tmp_path / 'model.json').write_text(json.dumps({'model': '/fixed/DeepSeek-V4.1-Flash', 'max_model_len': 32768}))
+def endpoint(tmp_path, request):
+    variant = getattr(request, 'param', 'v41-flash')
+    tokenizer = Tokenizer(variant)
+    model = '/fixed/DeepSeek-V4.1-Flash-1017' if variant == 'v41-flash-1017' else '/fixed/DeepSeek-V4.1-Flash'
+    (tmp_path / 'model.json').write_text(json.dumps({'model': model, 'max_model_len': 32768}))
     (tmp_path / 'gateway.json').write_text('{"reasoning":{"mode":"separate"}}')
     state = SimpleNamespace(records=[], models=[], closed=0, output=None, error=False, step=7, path=tmp_path, tokenizer=tokenizer)
 
@@ -143,8 +150,25 @@ def accumulate(events):
     return content, reasoning, list(calls.values()), finishes
 
 
+def assert_typed_replay(prompt):
+    assert '<tool_result>sunny</tool_result>' in prompt
+    assert '<｜DSML｜ parameter name="s" string="true">hello "world"\nline</｜DSML｜ parameter>' in prompt
+    assert '<｜DSML｜ parameter name="b" string="false">true</｜DSML｜ parameter>' in prompt
+
+
+def completed_response(response, stream):
+    assert response.status_code == 200, response.text
+    if not stream:
+        return response.json()
+    events = chunks(response)
+    terminal = [event for event in events if event['type'] in (
+        'response.completed', 'response.incomplete', 'response.failed')]
+    assert [event['type'] for event in terminal] == ['response.completed']
+    return terminal[0]['response']
+
+
 def test_deepseek_max_effort_uses_exact_template_budget(endpoint):
-    settings = load_reasoning_settings(endpoint.path, tokenizer=endpoint.tokenizer,
+    settings = load_reasoning_settings(endpoint.path, tokenizer=endpoint.tokenizer, backend='vllm_deepseek',
         enable_thinking=True, reasoning_effort='max')
     prompt = endpoint.tokenizer.apply_chat_template([{'role': 'user', 'content': 'hello'}], **settings.template_kwargs)
     assert 'Reasoning Effort: 100 ' in prompt
@@ -152,6 +176,7 @@ def test_deepseek_max_effort_uses_exact_template_budget(endpoint):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize('endpoint', TEMPLATE_VARIANTS, indirect=True)
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('thinking', [False, True])
 @pytest.mark.parametrize('tools', [False, True])
@@ -178,19 +203,66 @@ async def test_chat_thinking_and_typed_tool_cycle_uses_production_wire_deltas(en
     if tools:
         assert len(calls) == 1 and calls[0]['id'].startswith('call_')
         assert calls[0]['name'] == 'typed'
+        assert isinstance(calls[0]['arguments'], str)
         assert json.loads(calls[0]['arguments']) == ARGUMENTS
-        replay = body(tools=TOOLS, chat_template_kwargs={'enable_thinking': thinking}, messages=[
+        replay = body(stream=stream, tools=TOOLS, chat_template_kwargs={'enable_thinking': thinking}, messages=[
             *request['messages'], {'role': 'assistant', 'content': '', 'reasoning_content': reasoning,
               'tool_calls': [{'id': calls[0]['id'], 'type': 'function', 'function': {
                   'name': 'typed', 'arguments': calls[0]['arguments']}}]},
             {'role': 'tool', 'tool_call_id': calls[0]['id'], 'content': 'sunny'}])
         followup = await post(replay)
         assert followup.status_code == 200, followup.text
-        assert followup.json()['choices'][0]['message']['content'] == 'Final answer.'
-        assert '<tool_result>sunny</tool_result>' in endpoint.records[-1][0]
-        assert 'string="false">true</｜DSML｜ parameter>' in endpoint.records[-1][0]
+        if stream:
+            content, followup_reasoning, followup_calls, finishes = accumulate(chunks(followup))
+            assert finishes == ['stop'] and not followup_calls
+            assert followup.text.count('data: [DONE]') == 1
+        else:
+            choice = followup.json()['choices'][0]
+            assert choice['finish_reason'] == 'stop' and not choice['message'].get('tool_calls')
+            content = choice['message']['content']
+            followup_reasoning = choice['message'].get('reasoning_content', '')
+        assert content == 'Final answer.'
+        assert followup_reasoning == ('Inspect first.' if thinking else '')
+        assert endpoint.closed == 2
+        assert_typed_replay(endpoint.records[-1][0])
         if thinking:
             assert 'Inspect first.</think>' in endpoint.records[-1][0]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('endpoint', ['v41-flash-1017'], indirect=True)
+async def test_1017_keeps_both_tool_rounds_when_followup_omits_tools(endpoint):
+    messages = [{'role': 'user', 'content': 'Weather?'}]
+    call_ids = set()
+    for city, temperature, result in [('Paris', 21, 'sunny'), ('London', 16, 'rainy')]:
+        thought = f'Check {city}.'
+        endpoint.output = f'{thought}</think>' + DSML.replace('12.5', str(temperature))
+        response = await post(body(tools=TOOLS, messages=messages))
+        assert response.status_code == 200, response.text
+        choice = response.json()['choices'][0]
+        assert choice['finish_reason'] == 'tool_calls'
+        message = choice['message']
+        call, = message['tool_calls']
+        assert call['id'] not in call_ids
+        call_ids.add(call['id'])
+        assert json.loads(call['function']['arguments'])['n'] == temperature
+        messages.extend([
+            message,
+            {'role': 'tool', 'tool_call_id': call['id'], 'content': result},
+        ])
+
+    endpoint.output = None
+    response = await post(body(messages=messages))
+    assert response.status_code == 200, response.text
+    choice = response.json()['choices'][0]
+    assert choice['finish_reason'] == 'stop'
+    assert choice['message']['content'] == 'Final answer.'
+    prompt = endpoint.records[-1][0]
+    fragments = ['Check Paris.</think>', '<tool_result>sunny</tool_result>',
+                 'Check London.</think>', '<tool_result>rainy</tool_result>']
+    positions = [prompt.index(fragment) for fragment in fragments]
+    assert positions == sorted(positions)
+    assert endpoint.closed == 3
 
 
 @pytest.mark.anyio
@@ -219,6 +291,34 @@ async def test_effort_reaches_fixed_template_only(endpoint, value, budget):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize('endpoint', ['v41-flash-1017'], indirect=True)
+@pytest.mark.parametrize('effort,enable_thinking,budget', [
+    ('medium', None, 75), ('minimal', None, 50), ('xhigh', None, 75),
+    ('none', None, None), ('none', True, 75),
+])
+async def test_1017_template_effort_and_thinking_override(endpoint, effort, enable_thinking, budget):
+    request = body(reasoning_effort=effort)
+    if enable_thinking is not None:
+        request['chat_template_kwargs'] = {'enable_thinking': enable_thinking}
+    response = await post(request)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    choice = result['choices'][0]
+    assert choice['finish_reason'] == 'stop'
+    assert choice['message']['content'] == 'Final answer.'
+    prompt, sampling, _ = endpoint.records[0]
+    assert 'reasoning_effort' not in sampling
+    if budget is None:
+        assert 'Reasoning Effort:' not in prompt and prompt.endswith('</think>')
+        assert result['reasoning_status']['mode'] == 'disabled'
+        assert 'reasoning_content' not in choice['message']
+    else:
+        assert f'Reasoning Effort: {budget} ' in prompt and prompt.endswith('<think>')
+        assert result['reasoning_status']['mode'] == 'separate'
+        assert choice['message']['reasoning_content'] == 'Inspect first.'
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize('stream', [False, True])
 async def test_model_local_xhigh_reaches_backend_as_native_high_only(endpoint, stream):
     (endpoint.path / 'gateway.json').write_text(json.dumps({
@@ -239,26 +339,40 @@ async def test_xhigh_and_server_policy_are_rejected_before_engine(endpoint):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize('endpoint', TEMPLATE_VARIANTS, indirect=True)
 @pytest.mark.parametrize('stream', [False, True])
-async def test_stateless_responses_tools_and_rejections(endpoint, stream):
-    response = await post({'model': 'deepseek', 'input': 'Weather?', 'tools': [
-        {'type': 'function', **TOOLS[0]['function']}], 'stream': stream}, '/v1/responses')
-    assert response.status_code == 200, response.text
-    if stream:
-        events = chunks(response)
-        completed = next(e['response'] for e in events if e['type'] == 'response.completed')
-        assert 'Inspect first.' not in response.text
-    else:
-        completed = response.json()
-    call = completed['output'][0]
+@pytest.mark.parametrize('redeclare_tools', [False, True])
+async def test_stateless_responses_tools_and_rejections(endpoint, stream, redeclare_tools):
+    tools = [{'type': 'function', **TOOLS[0]['function']}]
+    response = await post({'model': 'deepseek', 'input': 'Weather?', 'tools': tools,
+                           'stream': stream}, '/v1/responses')
+    completed = completed_response(response, stream)
+    assert 'Inspect first.' not in response.text
+    assert completed['status'] == 'completed'
+    call, = completed['output']
     assert call['type'] == 'function_call' and call['name'] == 'typed'
+    assert call['call_id'].startswith('call_')
+    assert isinstance(call['arguments'], str)
     assert json.loads(call['arguments']) == ARGUMENTS
-    replay = await post({'model': 'deepseek', 'input': [
-        {'type': 'function_call', 'call_id': call['call_id'], 'name': call['name'], 'arguments': call['arguments']},
-        {'type': 'function_call_output', 'call_id': call['call_id'], 'output': 'sunny'}]}, '/v1/responses')
-    assert replay.status_code == 200, replay.text
-    assert replay.json()['output'][0]['content'][0]['text'] == 'Final answer.'
-    for extra in ({'previous_response_id': 'resp_prior'}, {'store': True}, {'reasoning': {'effort': 'high'}}):
+    if stream:
+        argument_deltas = ''.join(event['delta'] for event in chunks(response)
+                                  if event['type'] == 'response.function_call_arguments.delta')
+        assert argument_deltas == call['arguments']
+    replay_request = {'model': 'deepseek', 'stream': stream, 'input': [
+        {'role': 'user', 'content': 'Weather?'}, call,
+        {'type': 'function_call_output', 'call_id': call['call_id'], 'output': 'sunny'}]}
+    if redeclare_tools:
+        replay_request['tools'] = tools
+    replay = await post(replay_request, '/v1/responses')
+    followup = completed_response(replay, stream)
+    assert 'Inspect first.' not in replay.text
+    assert followup['status'] == 'completed'
+    message, = followup['output']
+    assert message['type'] == 'message'
+    assert message['content'][0]['text'] == 'Final answer.'
+    assert endpoint.closed == 2
+    assert_typed_replay(endpoint.records[-1][0])
+    for extra in ({'previous_response_id': 'resp_prior'}, {'store': True}, {'reasoning': {'summary': 'auto'}}):
         assert (await post({'model': 'deepseek', 'input': 'hello', **extra}, '/v1/responses')).status_code == 400
 
 
@@ -403,7 +517,7 @@ async def test_unsupported_media_embedding_rejected_before_tokenizer(endpoint, r
 
 def test_recipe_adapter_is_independent_of_all_chunk_boundaries(endpoint):
     from gateway.deepseek import DeepSeekOutput
-    settings = load_reasoning_settings(endpoint.path, tokenizer=endpoint.tokenizer)
+    settings = load_reasoning_settings(endpoint.path, tokenizer=endpoint.tokenizer, backend='vllm_deepseek')
     raw = 'Inspect first.</think>Answer\n' + DSML
     for split in range(len(raw) + 1):
         parser = DeepSeekOutput('chatcmpl-fixed', 'deepseek', settings, TOOLS)
@@ -496,12 +610,105 @@ def test_external_metadata_selects_builtin_parser_and_direct_local_tokenizer(tmp
         assert registry.get_capabilities('alias') == frozenset({'chat'})
 
 
-def test_fixed_template_rejects_unverified_replacement(endpoint):
-    from fastapi import HTTPException
-    endpoint.tokenizer.chat_template += '\n'
-    with pytest.raises(HTTPException) as error:
-        load_reasoning_settings(endpoint.path, tokenizer=endpoint.tokenizer)
-    assert error.value.status_code == 500
+@pytest.mark.anyio
+async def test_compatible_deepseek_template_accepts_a_new_effort_via_model_config(endpoint):
+    source = endpoint.tokenizer.chat_template.replace('"low": 50', '"low": 50, "brief": 38')
+    source = ('{%- if bos_token != "<｜begin▁of▁sentence｜>" -%}'
+              '{{ raise_exception("Missing tokenizer BOS") }}{%- endif -%}' + source)
+    endpoint.tokenizer.set_template(source)
+    (endpoint.path / 'gateway.json').write_text(json.dumps({
+        'reasoning': {'mode': 'separate', 'effort_map': {'shortest': 'brief'}}}))
+
+    response = await post(body(reasoning_effort='shortest'))
+    assert response.status_code == 200, response.text
+    assert 'Reasoning Effort: 38 ' in endpoint.records[-1][0]
+
+
+@pytest.mark.parametrize('metadata', [
+    {'model_type': 'deepseek_v41_text'},
+    {'architectures': ['DeepseekV41ForCausalLM']},
+])
+def test_deepseek_profile_uses_checkpoint_metadata_instead_of_directory_name(tmp_path, metadata):
+    from gateway.deepseek import is_deepseek_profile
+
+    model_config = tmp_path / 'model.json'
+    checkpoint = tmp_path / 'DeepSeek-V4.1-Flash-1017'
+    checkpoint.mkdir()
+    model_config.write_text(json.dumps({'model': str(checkpoint)}))
+    assert not is_deepseek_profile(tmp_path)
+
+    checkpoint = checkpoint.rename(tmp_path / 'serving-checkpoint')
+    (checkpoint / 'config.json').write_text(json.dumps(metadata))
+    model_config.write_text(json.dumps({'model': str(checkpoint)}))
+    assert is_deepseek_profile(tmp_path)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('endpoint', ['v41-flash-1017'], indirect=True)
+async def test_deepseek_backend_selects_profile_without_checkpoint_metadata(endpoint):
+    (endpoint.path / 'model.json').write_text('{"model":"/fixed/serving-checkpoint","max_model_len":32768}')
+    response = await post(body(reasoning_effort='none'))
+    assert response.status_code == 200, response.text
+    assert response.json()['reasoning_status']['mode'] == 'disabled'
+    assert endpoint.records[-1][0].endswith('</think>')
+
+
+@pytest.mark.anyio
+async def test_text_only_deepseek_skips_dsml_even_after_a_failed_tool_probe(endpoint):
+    source = endpoint.tokenizer.chat_template.replace(
+        'fn.arguments if fn.arguments is mapping', '{} if fn.arguments is mapping')
+    endpoint.tokenizer.set_template(source)
+
+    response = await post(body(reasoning_effort='max'))
+    assert response.status_code == 200, response.text
+    assert 'Reasoning Effort: 100 ' in endpoint.records[-1][0]
+    response = await post(body(tools=TOOLS))
+    assert response.status_code == 500, response.text
+    assert 'DSML' in response.json()['detail']
+    response = await post(body(tools=TOOLS, tool_choice='none'))
+    assert response.status_code == 200, response.text
+    response = await post(body(messages=[
+        {'role': 'user', 'content': 'hello'},
+        {'role': 'assistant', 'content': 'Error fetching response:',
+         'tool_calls': [{'id': 'call_failed', 'type': 'function',
+                         'function': {'name': 'typed', 'arguments': '{}'}}]},
+    ]))
+    assert response.status_code == 200, response.text
+    assert endpoint.closed == 3
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('history_message', [
+    {'role': 'assistant', 'tool_calls': [
+        {'id': 'call_1', 'type': 'function', 'function': {'name': 'typed', 'arguments': '{}'}}]},
+    {'role': 'tool', 'tool_call_id': 'call_1', 'content': 'sunny'},
+])
+async def test_deepseek_checks_dsml_on_tool_history_without_tool_definitions(endpoint, history_message):
+    source = endpoint.tokenizer.chat_template.replace(
+        'fn.arguments if fn.arguments is mapping', '{} if fn.arguments is mapping')
+    endpoint.tokenizer.set_template(source)
+
+    assert (await post(body())).status_code == 200
+    response = await post(body(messages=[{'role': 'user', 'content': 'hello'}, history_message]))
+    assert response.status_code == 500, response.text
+    assert 'DSML' in response.json()['detail']
+    assert endpoint.closed == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('old,new,detail', [
+    ('<think>', '<thinking>', 'prefilled <think>'),
+    ('"<think>" if thinking', '("<thinking>" if tools else "<think>") if thinking', 'prefilled <think>'),
+    ('set DSML = "｜DSML｜"', 'set DSML = "other"', 'DSML'),
+    ('fn.arguments if fn.arguments is mapping', '{} if fn.arguments is mapping', 'DSML'),
+    ('for k, v in args.items()', 'for k, v in (args.items() | list) * 2', 'DSML'),
+])
+async def test_deepseek_rejects_incompatible_template_before_inference(endpoint, old, new, detail):
+    endpoint.tokenizer.set_template(endpoint.tokenizer.chat_template.replace(old, new))
+    response = await post(body(tools=TOOLS))
+    assert response.status_code == 500, response.text
+    assert detail in response.json()['detail']
+    assert not endpoint.records
 
 
 @pytest.mark.anyio

@@ -281,10 +281,10 @@ class ReasoningStreamingTests(unittest.IsolatedAsyncioTestCase):
                 },
             }
         ]
-        with patch(
-            "gateway.triton_client.call_triton",
-            new=AsyncMock(return_value=generated),
-        ):
+        async def backend_deltas(*args, **kwargs):
+            yield generated
+
+        with patch("gateway.triton_client.stream_triton_http_text_deltas", backend_deltas):
             events = [
                 event
                 async for event in stream_tool_aware_response(
