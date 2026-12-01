@@ -20,7 +20,7 @@ pip-audit==2.10.1
 prometheus-client==0.26.0
 protobuf==6.33.6
 pydantic==2.14.1
-pymupdf==2.0
+pymupdf==2.2
 pytest==9.2.0
 pytest-cov==7.1.0
 python-rapidjson==1.25
