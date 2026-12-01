@@ -37,6 +37,7 @@ def main() -> int:
             "docker/runtime-locks/unified-vllm032.requirements.txt",
             ("--disable-pip", "--no-deps"),
         ),
+        ("requirements-client.txt", ()),
     ):
         path = ROOT / relative_path
         exceptions = (
