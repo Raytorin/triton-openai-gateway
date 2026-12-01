@@ -115,7 +115,7 @@ def test_actual_overlay_collects_pinned_audit_inputs_without_pip_resolution():
         "deepseek-recipe": "0.2.0",
         "ml-dtypes": "0.5.4",
         "protobuf": "6.33.6",
-        "python-rapidjson": "1.25",
+        "python-rapidjson": "1.26",
         "qwen-vl-utils": "0.0.14",
         "soundfile": "0.14.0",
         "soxr": "1.1.0",

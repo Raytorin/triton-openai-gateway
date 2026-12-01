@@ -13,6 +13,7 @@ Chat, Responses, LoRA selection and admission use one generation service.
 | `model`, string `input` | Required; uses the configured model chat template |
 | Message list `input`, `instructions` | Roles: user, assistant, system, developer; developer becomes system |
 | `input_text`, `output_text` | Text parts, including replay of returned assistant messages |
+| `refusal`, `phase` | Assistant history can contain a refusal part and an optional `commentary` or `final_answer` phase. The model template can use the phase |
 | `input_image.image_url` | HTTP(S) or image data URL; user messages only |
 | `tools` | Client-executed `function` definitions: name, description, parameters, strict=false/null |
 | `tool_choice` | auto, none, required, or `{type: function, name: ...}` |
@@ -24,10 +25,10 @@ Chat, Responses, LoRA selection and admission use one generation service.
 | `lora_name` | Gateway extension; same routing as Chat |
 | `metadata` | Echoed, never persisted |
 | `truncation` | disabled (default) or auto; no hidden summarization |
-| `stream` | Native Responses events, not Chat chunks |
+| `stream` | `true` selects Responses SSE. Omitted, `null` or `false` selects JSON |
 | `store`, `background` | Omitted/null/false only; no persistence or background execution |
 | `reasoning.effort` | Uses the model's allowed values and aliases, as in Chat. Omitted/null keeps the model default |
-| `parallel_tool_calls` | Omitted/null/true; false is rejected because the backend cannot enforce serial calls |
+| `parallel_tool_calls` | `false` permits at most one call per response. Omitted, `null` or `true` permits multiple |
 
 Unsupported fields return 400 before inference: built-in tools, strict function
 argument enforcement, file_id, input audio/video/PDF, text verbosity, nonempty
@@ -36,10 +37,18 @@ Use Chat for audio/video/PDF. Retrieval/deletion/cancellation by response ID,
 Conversations, compact, generated audio/images and legacy `/v1/completions`
 are not supported. Functions execute in the client, never in the gateway.
 
+The gateway checks function names, the requested tool choice and the call count
+before reporting successful completion. A violation returns 502 or
+`response.failed` once SSE has started. Function arguments use best-effort
+generation. The returned definition reports `strict:false` when strict is
+omitted or null. Explicit `strict:true` returns 400.
+
 **Deliberate default difference:** omitted `store` means **false**. Every turn
 must contain its own history; IDs do not identify retrievable server objects.
 Include each returned function call and its output in the next input. Calls and
-outputs must precede the next message. Instructions are supplied by the caller.
+outputs must precede the next message. Keep the original `arguments` string
+when replaying a call to retain numeric precision. Instructions are supplied by
+the caller.
 
 ## Token and context policy
 
@@ -170,8 +179,10 @@ content_part.added/done; output_text.delta/done; function_call_arguments.delta/d
 and exactly one terminal response.completed/incomplete/failed. All carry increasing
 `sequence_number`; item IDs, call IDs and output indices stay consistent.
 The stream ends after the terminal event, without Chat's `[DONE]` sentinel.
-Some existing Python and tool-aware Triton paths buffer generation before
-emitting deltas. Responses does not claim incremental tool decoding on those paths.
+Explicitly framed tool calls can stream argument fragments. A bare JSON document
+is classified as a call or plain content at completion. The legacy Python
+`chat_request` path can also buffer generation. Responses exposes reasoning
+token counts when available. The stream carries text and function-call events.
 
 Errors before headers use an HTTP error envelope. Errors after headers emit
 `error`, then `response.failed`. Partial output is marked incomplete, and a

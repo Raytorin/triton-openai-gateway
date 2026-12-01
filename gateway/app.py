@@ -11,7 +11,6 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Response, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import __author__, __repository__, __version__
@@ -49,6 +48,7 @@ from .schemas import (
     HybridEmbeddingsRequest,
     RerankRequest,
 )
+from .openai_contract import validate_chat_parameters
 from .settings import EMBEDDING_MAX_CONCURRENCY, TOKENIZER_PRELOAD, logger
 from .triton_client import call_triton_embeddings, call_triton_hybrid_embeddings, call_triton_rerank, close_grpc_client, close_http_client, is_triton_ready, list_ready_triton_models
 from .tracing import shutdown_tracing
@@ -141,7 +141,7 @@ async def log_request_validation_exception(_request, exc: RequestValidationError
     return JSONResponse(
         status_code=400 if _request.url.path in {"/responses", "/v1/responses"} else 422,
         content=({"error": {"message": "; ".join(str(e["msg"]) for e in diagnostics), "type": "invalid_request_error", "param": None, "code": None}}
-                 if _request.url.path in {"/responses", "/v1/responses"} else {"detail": jsonable_encoder(exc.errors())}),
+                 if _request.url.path in {"/responses", "/v1/responses"} else {"detail": diagnostics}),
     )
 
 
@@ -423,6 +423,7 @@ async def rerank(request: RerankRequest):
 
 @app.post("/v1/chat/completions")
 async def create_chat_completion(request: ChatCompletionRequest, response: Response = None, http_request: Request = None):
+    validate_chat_parameters(request)
     set_request_model(request.model)
     result = await until_disconnected(generate(request), http_request)
     if isinstance(result, GenerationStream):

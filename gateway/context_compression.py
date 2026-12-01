@@ -22,6 +22,7 @@ from fastapi import HTTPException
 
 from .cpu_work import run_cpu
 from .context_errors import ContextLengthExceeded
+from .exact_template import contains_decimal, exact_json_dumps
 from .prompt import (
     context_prompt_limit,
     fit_conversation_to_context,
@@ -896,17 +897,18 @@ def _inject_summary(
     ]
 
 
+def _serialize_summary_message(message: dict[str, Any], *, redact_sensitive: bool = False) -> str:
+    safe = _safe_message(message, redact_sensitive=redact_sensitive)
+    if contains_decimal(safe):
+        return exact_json_dumps(safe, sort_keys=True, separators=(",", ":"))
+    return json.dumps(safe, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+
+
 def _boundary_hashes(messages: list[dict[str, Any]]) -> list[str]:
     digest = hashlib.sha256()
     hashes: list[str] = []
     for message in messages:
-        payload = json.dumps(
-            _safe_message(message),
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-            default=str,
-        ).encode("utf-8")
+        payload = _serialize_summary_message(message).encode("utf-8")
         digest.update(len(payload).to_bytes(8, "big"))
         digest.update(payload)
         hashes.append(digest.hexdigest())
@@ -960,14 +962,7 @@ def _format_summary_source(
     offset: int,
 ) -> str:
     return "\n".join(
-        f"[m{offset + index:06d}] "
-        + json.dumps(
-            _safe_message(message),
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-            default=str,
-        )
+        f"[m{offset + index:06d}] {_serialize_summary_message(message)}"
         for index, message in enumerate(messages, start=1)
     )
 
@@ -1076,14 +1071,7 @@ def _build_verbatim_evidence(
 
     candidates: list[tuple[int, int, str]] = []
     for index, message in enumerate(messages, start=1):
-        safe = _safe_message(message, redact_sensitive=True)
-        serialized = json.dumps(
-            safe,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-            default=str,
-        )
+        serialized = _serialize_summary_message(message, redact_sensitive=True)
         score = _evidence_score(message, serialized)
         if score <= 0:
             continue

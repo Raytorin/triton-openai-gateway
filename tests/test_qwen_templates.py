@@ -28,6 +28,7 @@ def _raise_exception(message):
 
 
 class QwenTemplateTokenizer:
+    supports_exact_jinja_rendering = True
     """Render the real file with the same sandbox/features used by HF Jinja.
 
     Transformers is intentionally not required: only Jinja2 is a test dependency.

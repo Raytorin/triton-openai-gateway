@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
+from fastapi.testclient import TestClient
 from tritonclient.utils import InferenceServerException
 
 import gateway.app as gateway_app
@@ -274,6 +275,34 @@ def test_backend_failure_preserves_partial_text_without_success(monkeypatch, tmp
 
 
 @pytest.mark.parametrize("route", [CHAT, RESPONSES])
+@pytest.mark.parametrize("with_tools", [False, True])
+def test_text_after_engine_terminal_is_rejected(monkeypatch, tmp_path, route, with_tools):
+    async def results(self):
+        await anext(self.request_iterator)
+        self.requested_stream = True
+        yield BackendResult("The initial answer is long enough to reach the client before completion. " * 8,
+                            finished=True, reason="stop", count=2), None
+        trailing = BackendResult("Unexpected trailing text")
+        trailing.data.pop("generation_metadata")
+        yield trailing, None
+        self.terminal_read = True
+
+    monkeypatch.setattr(BackendStream, "results", results)
+    backend = BackendClient([])
+    prepare_model(monkeypatch, tmp_path, backend)
+    body = request_body(route)
+    if not with_tools:
+        body.pop("tools")
+    status, events, _ = asyncio.run(request_asgi(route, body, backend))
+    assert status == 200
+    assert "Unexpected trailing text" not in json.dumps(events)
+    if route == CHAT:
+        assert events[-1]["error"]["type"] == "server_error"
+    else:
+        assert events[-1]["type"] == "response.failed"
+
+
+@pytest.mark.parametrize("route", [CHAT, RESPONSES])
 def test_split_reasoning_tags_are_removed_before_tool_deltas(monkeypatch, tmp_path, route):
     backend = BackendClient(['<thi', 'nk>Hidden reasoning.</thi',
                              'nk><tool_call>{"name":"lookup","arguments":{"city":"London"}}</tool_call>'])
@@ -312,6 +341,33 @@ def test_reasoning_parser_preserves_literal_tags_inside_tool_arguments(monkeypat
         assert events[-1]["type"] == "response.completed"
         arguments = events[-1]["response"]["output"][0]["arguments"]
     assert json.loads(arguments) == {"city": "<think>keep</think>"}
+
+
+@pytest.mark.parametrize("route", [CHAT, RESPONSES])
+@pytest.mark.parametrize("raw,expected", [
+    ('<tool_call>{"name":"lookup","arguments":{"city":"<think>keep</think>"}}</tool_call>',
+     "<think>keep</think>"),
+    ("<tool_call><function=lookup><parameter=city>first\nassistant\nlast</parameter>"
+     "</function></tool_call>", "first\nassistant\nlast"),
+    ('Visible answer.\nuser\nAnother turn <tool_call>{"name":"lookup","arguments":{}}</tool_call>', None),
+])
+def test_complete_tool_arguments_preserve_literal_markers(monkeypatch, tmp_path, route, raw, expected):
+    prepare_model(monkeypatch, tmp_path, BackendClient([raw]))
+    (tmp_path / "gateway.json").write_text('{"reasoning":{"mode":"disabled","parser":"think_tags"}}')
+    body = request_body(route)
+    body["stream"] = False
+    body.pop("stream_options", None)
+    response = TestClient(gateway_app.app).post(route, json=body)
+    assert response.status_code == 200, response.text
+    if route == CHAT:
+        calls = [call["function"] for call in response.json()["choices"][0]["message"].get("tool_calls", [])]
+    else:
+        calls = [item for item in response.json()["output"] if item["type"] == "function_call"]
+    if expected is None:
+        assert not calls
+    else:
+        assert len(calls) == 1
+        assert json.loads(calls[0]["arguments"]) == {"city": expected}
 
 
 @pytest.mark.parametrize("route", [CHAT, RESPONSES])

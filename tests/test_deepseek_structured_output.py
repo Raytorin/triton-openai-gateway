@@ -45,7 +45,7 @@ def request(route, stream, **extra):
                                   "strict": True, "schema": SCHEMA}}, **extra}
 
 
-def install_output(monkeypatch, endpoint, text, *, reason="stop", eos=False):
+def install_output(monkeypatch, endpoint, text, *, reason="stop", eos=False, stop_reason=1):
     async def wire(*args, **kwargs):
         item = args[2][0]
         endpoint.records.append((item.prompt, item.sampling, item.stream))
@@ -54,7 +54,7 @@ def install_output(monkeypatch, endpoint, text, *, reason="stop", eos=False):
             for index, start in enumerate(range(0, len(raw), endpoint.step), 1):
                 yield engine_response(raw[start:start + endpoint.step], completion_tokens=index)
             yield engine_response("", finished=True, reason=reason, completion_tokens=max(101, len(raw) + 1),
-                                  stop_reason=1 if reason == "stop" else None)
+                                  stop_reason=stop_reason if reason == "stop" else None)
         finally:
             endpoint.closed += 1
     monkeypatch.setattr(tc, "_stream_grpc_results", wire)
@@ -109,6 +109,76 @@ async def test_json_schema_preserves_literal_markers_and_forwards_grammar(
     assert not prompt.endswith("<think>")
     assert json.loads(sampling["structured_outputs"]) == {"json": SCHEMA}
     assert remote_stream is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_json_object_preserves_numbers_outside_binary_float_range(
+        endpoint, metadata_engine, monkeypatch, stream):
+    literal = '{"huge":1e9999999999999999999,"tiny":1e-999,"exact":0.12345678901234567890123456789}'
+    endpoint.step = 3
+    install_output(monkeypatch, endpoint, literal, eos=True)
+    response = await post(body(stream=stream, response_format={"type": "json_object"}))
+    assert result_text(response, "/v1/chat/completions", stream) == literal
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("stop_source", ["native", "local", "local_unquoted"])
+async def test_caller_stop_preserves_partial_json(
+        endpoint, metadata_engine, monkeypatch, stream, stop_source):
+    endpoint.step = 2
+    stop = "HALT"
+    prefix = '{"value":"'
+    if stop_source == "native":
+        install_output(monkeypatch, endpoint, prefix, stop_reason=stop)
+    elif stop_source == "local":
+        install_output(monkeypatch, endpoint, prefix + stop + 'tail"}', eos=True)
+    else:
+        stop = "<HALT>"
+        prefix = '{"value":'
+        install_output(monkeypatch, endpoint, prefix + stop + 'tail', eos=True)
+    response = await post(body(stream=stream, stop=["unused", stop], response_format={"type": "json_object"}))
+    assert result_text(response, "/v1/chat/completions", stream) == prefix
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("raw,reason,stop_reason", [
+    ('{"value":' + EOS + 'HALT', 'stop', 'HALT'),
+    ('{"value":', 'stop', 'another stop'),
+    ('{"value":"HALT', 'abort', None),
+])
+async def test_stop_does_not_hide_invalid_json_or_engine_abort(
+        endpoint, metadata_engine, monkeypatch, stream, raw, reason, stop_reason):
+    endpoint.step = 2
+    install_output(monkeypatch, endpoint, raw, reason=reason, stop_reason=stop_reason)
+    response = await post(body(stream=stream, stop="HALT", response_format={"type": "json_object"}))
+    if stream:
+        events = chunks(response)
+        assert any("error" in event for event in events), response.text
+        assert not any(choice.get("finish_reason") for event in events for choice in event.get("choices", []))
+    else:
+        assert response.status_code == 502, response.text
+
+
+@pytest.mark.anyio
+async def test_explicit_local_stop_closes_legacy_stream(endpoint, monkeypatch):
+    reached = []
+
+    async def wire(*args, **kwargs):
+        try:
+            yield engine_response('{"value":"HA')
+            yield engine_response('LTtail"}')
+            reached.append('read_after_stop')
+            raise RuntimeError('legacy stream continued past caller stop')
+        finally:
+            reached.append('closed')
+
+    monkeypatch.setattr(tc, '_stream_grpc_results', wire)
+    response = await post(body(stream=True, stop='HALT', response_format={'type': 'json_object'}))
+    assert result_text(response, '/v1/chat/completions', True) == '{"value":"'
+    assert reached == ['closed']
 
 
 @pytest.mark.anyio

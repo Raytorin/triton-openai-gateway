@@ -13,6 +13,7 @@ Chat, Responses, выбор LoRA и admission используют общий с
 | `model`, строковый `input` | Обязательные; применяется chat template модели |
 | Список сообщений `input`, `instructions` | Роли user, assistant, system, developer; developer преобразуется в system |
 | `input_text`, `output_text` | Текстовые части, включая историю ответов assistant |
+| `refusal`, `phase` | В истории assistant можно передать отказ и указать фазу `commentary` или `final_answer`. Фаза доступна шаблону модели |
 | `input_image.image_url` | HTTP(S) или image data URL; только сообщения user |
 | `tools` | Клиентские функции: name, description, parameters, strict=false/null |
 | `tool_choice` | auto, none, required или `{type: function, name: ...}` |
@@ -24,10 +25,10 @@ Chat, Responses, выбор LoRA и admission используют общий с
 | `lora_name` | Расширение gateway; маршрутизация как в Chat |
 | `metadata` | Возвращается в ответе, не сохраняется |
 | `truncation` | disabled по умолчанию или auto; скрытого суммаризирования нет |
-| `stream` | События Responses, а не Chat chunks |
+| `stream` | При `true` возвращаются события Responses SSE. При `false`, `null` или пропуске поля возвращается JSON |
 | `store`, `background` | Только отсутствие/null/false; хранения и фонового выполнения нет |
 | `reasoning.effort` | Уровни и алиасы из настроек модели, как в Chat. При пропуске/null действует значение по умолчанию |
-| `parallel_tool_calls` | Отсутствие/null/true; false отклоняется, backend не гарантирует последовательные вызовы |
+| `parallel_tool_calls` | При `false` допускается до одного вызова за ответ. При `true`, `null` или пропуске поля вызовов может быть несколько |
 
 Неподдерживаемые параметры возвращают 400 до инференса: встроенные инструменты,
 strict для аргументов функций, file_id, входные audio/video/PDF, text verbosity,
@@ -36,11 +37,18 @@ background=true. Audio/video/PDF доступны через Chat. Получе�
 по ID, Conversations, compact, генерация audio/images и legacy `/v1/completions`
 не поддерживаются. Функции выполняет клиент.
 
+Перед успешным завершением шлюз проверяет имена функций, условие `tool_choice`
+и число вызовов. При нарушении возвращается HTTP 502, а в уже начатом
+потоке — `response.failed`. Аргументы генерируются без строгой проверки схемы.
+При пропуске `strict` или значении `null` в ответе указано `strict:false`.
+Запрос с `strict:true` возвращает 400.
+
 **Отличие default от OpenAI:** опущенный `store` означает **false**. Каждый ход
 передаёт собственную историю; ID не обозначают доступные для получения объекты.
 В следующий input добавляются вызовы функций и результаты с тем же call_id.
-Вызовы и результаты должны предшествовать следующему сообщению.
-Instructions передаёт клиент.
+Вызовы и результаты должны предшествовать следующему сообщению. При повторной
+передаче вызова используйте исходную строку `arguments`, чтобы сохранить
+точность чисел. Instructions передаёт клиент.
 
 ## Политика токенов и контекста
 
@@ -172,8 +180,11 @@ content_part.added/done; output_text.delta/done; function_call_arguments.delta/d
 и ровно одно терминальное response.completed/incomplete/failed. sequence_number
 возрастает; item ID, call ID и output_index согласованы на протяжении потока.
 После терминального события поток заканчивается без Chat-маркера `[DONE]`.
-Некоторые Python и tool-aware пути Triton буферизуют генерацию перед выдачей.
-На этих путях Responses не обещает инкрементальную генерацию аргументов функций.
+Аргументы вызовов с явными границами могут приходить по частям. Для JSON
+без таких границ шлюз определяет, вызов это или обычный ответ, после завершения.
+Прежний Python-бэкенд с `chat_request` также может буферизовать ответ.
+Responses возвращает число токенов рассуждений, если оно доступно. По SSE
+передаются события текста и вызовов функций.
 
 Ошибки до заголовков возвращаются HTTP-ответом. После заголовков выдаются
 `error` и `response.failed`. Частичный вывод помечается как незавершённый.

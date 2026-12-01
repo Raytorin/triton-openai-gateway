@@ -357,6 +357,22 @@ def check_clients(url):
     captured = httpx.get(url+"/captured").json()
     assert [row["body"]["stream_options"]["include_usage"] for row in captured[usage_start:]] == [True, True, False, False]
     print("openai/litellm: Chat SSE include_usage forwarded and SDK usage recovered")
+    compatibility_fields = {
+        "metadata": {"trace": "fixture"}, "user": "fixture-user",
+        "safety_identifier": "fixture-safety", "prompt_cache_key": "fixture-cache",
+    }
+    chat = client.chat.completions.create(model="test", messages=chat_messages, stream=None,
+                                         **compatibility_fields)
+    assert chat.choices[0].message.content == "It is sunny"
+    body = httpx.get(url+"/captured").json()[-1]["body"]
+    assert all(body.get(key) == value for key, value in compatibility_fields.items())
+    try:
+        client.chat.completions.create(model="test", messages=chat_messages, n=2)
+    except openai.BadRequestError as exc:
+        assert "Unsupported Chat parameter: n" in str(exc)
+    else:
+        raise AssertionError("Gateway silently accepted multiple Chat choices")
+    print("openai: Chat SDK metadata remains accepted and unsupported controls return HTTP 400")
     check_tool_stream_clients(url, client, litellm)
     reasoning = {"effort": "low"}
     response = client.responses.create(model="test", input="Hello", reasoning=reasoning, store=False)
