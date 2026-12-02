@@ -272,3 +272,40 @@ production profiling.
 - Test load, unload, pod restart, client cancellation, and long media requests.
 - Review `trust_remote_code=true` for every model; model repository contents are
   executable code when this option is enabled.
+
+## vLLM model readiness and stalls
+
+For a model served by `vllm_multimodal` or `vllm_deepseek`, check runtime
+readiness on the Triton HTTP port.
+
+```bash
+curl -fsS http://127.0.0.1:8000/v2/models/MODEL_NAME/ready
+```
+
+Once the backend detects engine death, the model reports unready and the
+backend rejects new requests with Triton `UNAVAILABLE`. Models with
+`ENABLE_VLLM_HEALTH_CHECK=true` retain the existing unload on a failed
+request-time health check.
+
+The backend logs `backend.stream_stalled` once per pause when streams have
+already received engine output, at least one is awaiting more, and no stream
+receives further engine output within the configured interval. The warning
+leaves requests running. For a stall before the first output, use the native
+vLLM engine warnings. Set the
+`VLLM_STREAM_STALL_WARNING_SECONDS` string parameter in the model's
+`config.pbtxt` to tune the interval. It defaults to `"60"`. Set it to `"0"`
+to disable the warning.
+
+For a Kubernetes Deployment dedicated to one model, set the existing Helm
+readiness values to the model endpoint. Substitute the actual model name.
+
+```yaml
+readinessProbe:
+  path: /v2/models/MODEL_NAME/ready
+  port: http
+```
+
+Keep startup and liveness pointed at the server process. A failed readiness
+probe removes the pod from normal Service routing, including its management
+routes if they use the same Service. Use direct pod access for operator
+requests while the pod is unready.

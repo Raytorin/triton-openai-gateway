@@ -42,6 +42,7 @@ import triton_python_backend_utils as pb_utils
 from vllm.engine.arg_utils import AsyncEngineArgs
 
 from utils.device_config import local_parallel_world_size
+from utils.engine_health import StreamProgress
 from utils.hybrid_embeddings import load_pooling_model_metadata
 from utils.metrics import (
     RequestTokenAccumulator,
@@ -223,7 +224,17 @@ class TritonPythonModel:
         self._enable_health_check = self._get_bool_config_param(
             "ENABLE_VLLM_HEALTH_CHECK"
         )
-        self._is_healthy = True
+        self._is_healthy = False
+        self._engine_health_lock = threading.Lock()
+        parameter = "VLLM_STREAM_STALL_WARNING_SECONDS"
+        try:
+            warning_seconds = int(self._get_string_config_param(parameter) or "60")
+            if warning_seconds < 0:
+                raise ValueError
+        except ValueError:
+            raise ValueError(f"{parameter} must be a nonnegative integer") from None
+        self._stream_progress = StreamProgress(warning_seconds)
+        self._stream_stall_timer = None
 
         # Initialize engine arguments
         # TODO: Move this into _init_engine(), after moving check metrics enabled.
@@ -260,6 +271,7 @@ class TritonPythonModel:
         self._response_queue = queue.Queue(maxsize=response_queue_size)
         self._response_thread = threading.Thread(target=self._response_loop)
         self._response_thread.start()
+        self._is_healthy = True
         log_event(
             self.logger,
             "backend.ready",
@@ -385,6 +397,8 @@ class TritonPythonModel:
                     self._llm_engine_start_cv.notify_all()
                     return
             raise e
+        finally:
+            self._is_healthy = False
 
         self._llm_engine = None
         log_event(
@@ -605,7 +619,23 @@ class TritonPythonModel:
 
         return request_task_name
 
+    def is_ready(self):
+        """Answer Triton with local lifecycle state and vLLM's cached failure flag."""
+        engine = getattr(self, "_llm_engine", None)
+        return (
+            getattr(self, "_is_healthy", False)
+            and engine is not None
+            and not self._llm_engine_shutdown_event.is_set()
+            and not getattr(engine, "errored", False)
+        )
+
     def execute(self, requests):
+        if not self.is_ready():
+            engine = getattr(self, "_llm_engine", None)
+            if getattr(engine, "errored", False):
+                self._mark_engine_unhealthy()
+            self._respond_unavailable(requests)
+            return None
         if self._enable_health_check and not self._check_health(requests):
             return None
         for request in requests:
@@ -626,6 +656,7 @@ class TritonPythonModel:
         request_id = get_triton_request_id(request)
         engine_request_id = ""
         stream = False
+        waiting_for_output = False
         response_sender = request.get_response_sender()
         response_state = {
             "response_sender": response_sender,
@@ -677,12 +708,22 @@ class TritonPythonModel:
 
             request_id = request.request_id
             engine_request_id = request.id
-            stream = bool(request.stream)
+            warn_on_stream_stall = (
+                request_task_name == "generate"
+                and self._stream_progress.warning_seconds > 0
+            )
 
             response_iterator = request.execute()
 
             request_output_state = {}
             async for request_output in response_iterator:
+                stream = bool(request.stream)
+                watch_progress = stream and warn_on_stream_stall
+                if waiting_for_output:
+                    self._stream_progress.ended_waiting()
+                    waiting_for_output = False
+                if watch_progress:
+                    self._stream_progress.observed_output(time.monotonic())
                 if first_output_at is None:
                     first_output_at = time.monotonic()
                 token_accumulator.observe(request_output)
@@ -742,6 +783,10 @@ class TritonPythonModel:
                         flags = pb_utils.TRITONSERVER_RESPONSE_COMPLETE_FINAL
                         decrement_ongoing_request_count = False
                     await self._enqueue_response((response_state, response, flags))
+                    if watch_progress and not request_output.finished:
+                        self._stream_progress.started_waiting(time.monotonic())
+                        waiting_for_output = True
+                        self._schedule_stream_stall_check()
 
             # Send the last response which contains all the outputs if not streaming.
             if not request.stream:
@@ -787,6 +832,8 @@ class TritonPythonModel:
             raise e
 
         finally:
+            if waiting_for_output:
+                self._stream_progress.ended_waiting()
             if self._request_token_metrics is not None:
                 self._request_token_metrics.increment(
                     token_accumulator.prompt_tokens,
@@ -870,6 +917,67 @@ class TritonPythonModel:
             verified_request = request
         return verified_request
 
+    def _schedule_stream_stall_check(self):
+        if self._stream_stall_timer is None:
+            delay = min(5, self._stream_progress.warning_seconds)
+            self._stream_stall_timer = asyncio.get_running_loop().call_later(
+                delay, self._check_stream_stall
+            )
+
+    def _check_stream_stall(self):
+        self._stream_stall_timer = None
+        progress = self._stream_progress
+        if not self.is_ready() or not progress.waiting:
+            return
+        elapsed = progress.check_stall(time.monotonic())
+        if elapsed is not None:
+            log_event(
+                self.logger,
+                "backend.stream_stalled",
+                level="warning",
+                model=self.model_config["name"],
+                waiting_streams=progress.waiting,
+                seconds_without_output=round(elapsed, 3),
+                warning_seconds=progress.warning_seconds,
+            )
+        self._schedule_stream_stall_check()
+
+    def _mark_engine_unhealthy(self):
+        with self._engine_health_lock:
+            if not self._is_healthy:
+                return
+            self._is_healthy = False
+        log_event(
+            self.logger,
+            "backend.engine_unavailable",
+            level="error",
+            model=self.model_config["name"],
+        )
+        if self._enable_health_check:
+            try:
+                pb_utils.unload_model(self.model_config["name"])  # non-blocking
+            except Exception as error:
+                log_event(
+                    self.logger,
+                    "backend.unload_failed",
+                    level="error",
+                    model=self.model_config["name"],
+                    error_type=type(error).__name__,
+                )
+
+    @staticmethod
+    def _respond_unavailable(requests):
+        for request in requests:
+            request.get_response_sender().send(
+                pb_utils.InferenceResponse(
+                    error=pb_utils.TritonError(
+                        message="Model is unavailable due to unhealthy vLLM engine",
+                        code=pb_utils.TritonError.UNAVAILABLE,
+                    )
+                ),
+                flags=pb_utils.TRITONSERVER_RESPONSE_COMPLETE_FINAL,
+            )
+
     def _check_health(self, requests):
         coro = self._llm_engine.check_health()
         future = asyncio.run_coroutine_threadsafe(coro, self._event_loop)
@@ -885,22 +993,13 @@ class TritonPythonModel:
                 error=str(e),
                 traceback=traceback.format_exc(),
             )
-            pb_utils.unload_model(self.model_config["name"])  # non-blocking
-            self._is_healthy = False
+            self._mark_engine_unhealthy()
         if not self._is_healthy:
-            for request in requests:
-                request.get_response_sender().send(
-                    pb_utils.InferenceResponse(
-                        error=pb_utils.TritonError(
-                            message="Model is unavailable due to unhealthy vLLM engine",
-                            code=pb_utils.TritonError.UNAVAILABLE,
-                        )
-                    ),
-                    flags=pb_utils.TRITONSERVER_RESPONSE_COMPLETE_FINAL,
-                )
+            self._respond_unavailable(requests)
         return self._is_healthy
 
     def finalize(self):
+        self._is_healthy = False
         log_event(
             self.logger,
             "backend.finalizing",
