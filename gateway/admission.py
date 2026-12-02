@@ -100,7 +100,7 @@ class AdmissionController:
         self._lock = asyncio.Lock()
         self._condition = asyncio.Condition()
 
-    async def acquire(self, route: str, model: str, model_path: Path) -> AdmissionLease:
+    async def acquire(self, route: str, model: str, model_path: Path | None) -> AdmissionLease:
         policy = load_admission_policy(model_path, route)
         global_gate = await self._gate(
             ("global", policy.global_gate),
@@ -167,10 +167,12 @@ class AdmissionController:
             return gate
 
 
-def load_admission_policy(model_path: Path, route: str) -> AdmissionPolicy:
-    config_path = model_path / "gateway.json"
-    modified_ns = config_path.stat().st_mtime_ns if config_path.is_file() else 0
-    configured = _read_admission_config(str(config_path), modified_ns)
+def load_admission_policy(model_path: Path | None, route: str) -> AdmissionPolicy:
+    configured = {}
+    if model_path is not None:
+        config_path = model_path / "gateway.json"
+        modified_ns = config_path.stat().st_mtime_ns if config_path.is_file() else 0
+        configured = _read_admission_config(str(config_path), modified_ns)
     route_config = configured.get(route, {})
     if not isinstance(route_config, dict):
         route_config = {}
@@ -183,6 +185,8 @@ def load_admission_policy(model_path: Path, route: str) -> AdmissionPolicy:
     prefix = "MEDIA" if route == "media" else route.upper()
     if route == "media":
         default_inflight, default_queue = 4, 16
+    elif route == "audio":
+        default_inflight, default_queue = 1, 8
     elif route == "rerank":
         # A Python reranker normally owns one GPU model instance.
         default_inflight, default_queue = 1, 64

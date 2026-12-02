@@ -6,6 +6,8 @@ xgrammar==0.2.8
 # Shared backend imports media modules at import time, though facade rejects media.
 av
 pymupdf
+# The standalone gateway accepts multipart audio uploads.
+python-multipart==0.0.32
 
 pip
 decord

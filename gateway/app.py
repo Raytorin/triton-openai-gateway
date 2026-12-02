@@ -12,9 +12,11 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Response, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette._utils import get_route_path
 
 from . import __author__, __repository__, __version__
 from .admission import AdmissionLease
+from .audio_models import AUDIO_TRANSCRIPTIONS_PATH, load_audio_transcription_models
 from .context_errors import ContextLengthExceeded
 from .cpu_work import run_cpu
 from .embeddings import (
@@ -62,6 +64,7 @@ from .generation_types import (
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    load_audio_transcription_models()
     preload_task = None
     if TOKENIZER_PRELOAD:
         preload_task = asyncio.create_task(registry.preload_tokenizers())
@@ -95,7 +98,9 @@ app = FastAPI(
 )
 app.add_middleware(RequestContextMiddleware)
 
+from .audio_transcriptions import AudioTranscriptionError, router as audio_transcriptions_router
 from .responses import router as responses_router
+app.include_router(audio_transcriptions_router)
 app.include_router(responses_router)
 
 
@@ -109,12 +114,14 @@ async def log_http_exception(_request, exc: HTTPException):
         status_code=exc.status_code,
         detail=str(exc.detail),
     )
-    if isinstance(exc, ContextLengthExceeded):
+    is_audio_route = get_route_path(_request.scope) == AUDIO_TRANSCRIPTIONS_PATH
+    if isinstance(exc, (ContextLengthExceeded, AudioTranscriptionError)):
         content = {"error": exc.error}
-    elif _request.url.path in {"/responses", "/v1/responses"}:
-        content = {"error": {"message": str(exc.detail),
-                            "type": "invalid_request_error" if exc.status_code < 500 else "server_error",
-                            "param": None, "code": None}}
+    elif is_audio_route or _request.url.path in {"/responses", "/v1/responses"}:
+        error_type = "invalid_request_error" if exc.status_code < 500 else "server_error"
+        if is_audio_route and exc.status_code == 429:
+            error_type = "rate_limit_error"
+        content = {"error": {"message": str(exc.detail), "type": error_type, "param": None, "code": None}}
     else:
         content = {"detail": exc.detail}
     return JSONResponse(status_code=exc.status_code, content=content, headers=exc.headers)
@@ -247,6 +254,8 @@ async def prometheus_metrics():
 async def list_models():
     ready_models = await list_ready_triton_models()
     model_names = ready_models if ready_models is not None else registry.list_models()
+    if audio_models := load_audio_transcription_models():
+        model_names = list(dict.fromkeys([*model_names, *audio_models]))
     models = [
         {
             "id": model_name,
