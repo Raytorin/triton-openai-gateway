@@ -294,26 +294,41 @@ def check_clients(url):
     for start in client_starts:
         assert "max_output_tokens" not in captured[start]["body"]
         assert captured[start+1]["body"]["max_output_tokens"] == 77
-    # Characterize the provider adapter boundary: LiteLLM raises small limits
-    # before they reach our API. This is not gateway compatibility for 1..15.
+    # LiteLLM raises small positive limits to 16 before sending them to the gateway.
     boundary_start = len(captured)
     direct = client.responses.create(model="test", input="Hello", max_output_tokens=1, store=False)
     adapted = lite(input="Hello", max_output_tokens=1, store=False)
     assert direct.max_output_tokens == 1
     assert adapted.max_output_tokens == 16
-    for invalid in (0, -1, True, False):
+    invalid_limits = (0, -1, False)
+    for invalid in (*invalid_limits, True):
         try:
             client.responses.create(model="test", input="Hello", max_output_tokens=invalid, store=False)
-        except openai.BadRequestError:
-            pass
+        except openai.BadRequestError as exc:
+            assert exc.status_code == 400, (invalid, exc)
         else:
             raise AssertionError(f"Gateway accepted invalid limit: {invalid!r}")
-        assert lite(input="Hello", max_output_tokens=invalid, store=False).max_output_tokens == 16
+        if invalid is True:
+            # LiteLLM treats True as 1 when applying the minimum.
+            assert lite(input="Hello", max_output_tokens=invalid, store=False).max_output_tokens == 16
+            continue
+        try:
+            lite(input="Hello", max_output_tokens=invalid, store=False)
+        except litellm.BadRequestError as exc:
+            assert exc.status_code == 400, (invalid, exc)
+        else:
+            raise AssertionError(f"LiteLLM accepted invalid limit: {invalid!r}")
+
+    boundary = httpx.get(url+"/captured").json()[boundary_start:]
+    assert boundary[0]["body"]["max_output_tokens"] == 1
+    assert boundary[1]["body"]["max_output_tokens"] == 16
+    for record, expected in zip(boundary[3::2], (*invalid_limits, 16), strict=True):
+        actual = record["body"]["max_output_tokens"]
+        assert type(actual) is type(expected) and actual == expected, (actual, expected)
+
     for name, create in (("openai", lambda **kw: client.responses.create(model="test", **kw)), ("litellm", lite)):
         events = list(create(input="exhaust-output", stream=True, max_output_tokens=16, store=False))
-        # LiteLLM 1.103.0 relabels the terminal event but preserves response.status.
-        expected_type = "response.incomplete" if name == "openai" else "response.completed"
-        assert events[-1].type == expected_type
+        assert events[-1].type == "response.incomplete", (name, events[-1].type)
         assert events[-1].response.status == "incomplete"
         assert events[-1].response.output == []
         assert events[-1].response.incomplete_details.reason == "max_output_tokens"
@@ -329,11 +344,6 @@ def check_clients(url):
         else:
             raise AssertionError("Revisit SDK incomplete handling: helper behavior changed")
     captured = httpx.get(url+"/captured").json()
-    boundary = captured[boundary_start:]
-    assert boundary[0]["body"]["max_output_tokens"] == 1
-    assert boundary[1]["body"]["max_output_tokens"] == 16
-    for index in range(2, 10, 2):
-        assert boundary[index+1]["body"]["max_output_tokens"] == 16
     usage_start = len(captured)
     chat_messages = [{"role": "user", "content": "Hello"}]
     for include_usage in (True, False):
@@ -369,7 +379,8 @@ def check_clients(url):
     try:
         client.chat.completions.create(model="test", messages=chat_messages, n=2)
     except openai.BadRequestError as exc:
-        assert "Unsupported Chat parameter: n" in str(exc)
+        assert exc.status_code == 400
+        assert isinstance(exc.body, dict) and exc.body.get("detail") == "Unsupported Chat parameter: n", exc.body
     else:
         raise AssertionError("Gateway silently accepted multiple Chat choices")
     print("openai: Chat SDK metadata remains accepted and unsupported controls return HTTP 400")
@@ -549,9 +560,9 @@ def check_clients(url):
     print(json.dumps({"openai": version("openai"), "litellm": version("litellm"),
         "requests": len(captured), "routes": ["/v1/responses", "/v1/chat/completions"],
         "deepseek_production_gateway_requests": deep_requests, "chat_thinking_wire_cases": len(chat_cases), "reasoning_effort_forwarding": ["high", "xhigh"], "injected_default_limit": False,
-        "litellm_minimum_explicit_limit": 16, "litellm_invalid_integer_limits_normalized": True,
+        "litellm_minimum_explicit_limit": 16, "litellm_invalid_integer_limits_normalized": False,
         "sdk_incomplete_requires_terminal_event_handling": True,
-        "litellm_incomplete_event_type": "response.completed", "context_overflow_sdk_cases": context_cases}))
+        "litellm_incomplete_event_type": "response.incomplete", "context_overflow_sdk_cases": context_cases}))
     client.close()
 
 
