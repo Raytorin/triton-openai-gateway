@@ -14,6 +14,7 @@ from gateway.context_compression import load_context_compression_settings, prepa
 from gateway.generation import _prepare_responses_context
 from gateway.generation_types import GenerationEvent, GenerationStream
 from gateway.prompt import fit_conversation_to_context
+from gateway.schemas import ChatCompletionRequest
 from gateway.token_budget import GenerationLimits, choose_budget
 from gateway.triton_client import _triton_grpc_error
 
@@ -188,7 +189,6 @@ def test_http_backend_context_is_normalized_without_diagnostics(operation):
 def test_http_stream_backend_context_is_normalized(status):
     import httpx
     import gateway.triton_client as tc
-    from types import SimpleNamespace
     text = "The decoder prompt (length 120) is longer than the maximum model length of 100. PRIVATE_DIAGNOSTIC"
     async def run():
         content = json.dumps({"error": text})
@@ -199,7 +199,8 @@ def test_http_stream_backend_context_is_normalized(status):
             with patch.object(tc, "get_http_client", return_value=client), \
                  patch.object(tc, "_supports_generation_metadata", AsyncMock(return_value=False)):
                 with pytest.raises(HTTPException) as caught:
-                    async for _ in tc.stream_triton_to_openai(SimpleNamespace(model="fixture"), None, "hello", {}):
+                    request = ChatCompletionRequest(model="fixture", messages=[{"role": "user", "content": "hello"}])
+                    async for _ in tc.stream_triton_to_openai(request, None, "hello", {}):
                         pass
         return caught.value
     error = asyncio.run(run())
@@ -224,7 +225,6 @@ def test_grpc_stream_status_error_keeps_safe_context_contract():
     import gateway.triton_client as tc
     from grpc import StatusCode
     from grpc.aio import AioRpcError
-    from types import SimpleNamespace
     text = "The decoder prompt (length 120) is longer than the maximum model length of 100. PRIVATE_DIAGNOSTIC"
     async def source(*args, **kwargs):
         raise AioRpcError(StatusCode.INVALID_ARGUMENT, None, None, details=text)
@@ -234,8 +234,8 @@ def test_grpc_stream_status_error_keeps_safe_context_contract():
              patch.object(tc, "_generation_outputs", AsyncMock(return_value=([], False))), \
              patch.object(tc, "_stream_grpc_results", source):
             with pytest.raises(HTTPException) as caught:
-                async for _ in tc.stream_triton_multimodal_to_openai(
-                        SimpleNamespace(model="fixture"), None, "hello", {}, []):
+                request = ChatCompletionRequest(model="fixture", messages=[{"role": "user", "content": "hello"}])
+                async for _ in tc.stream_triton_multimodal_to_openai(request, None, "hello", {}, []):
                     pass
         return caught.value
     error = asyncio.run(run())

@@ -4,11 +4,13 @@
 from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
+import httpx
 import pytest
 
 from gateway.app import app
 from gateway.generation_types import GenerationResult
 from gateway.responses import ResponsesRequest, to_chat
+from test_thinking_budget_http import ANSWER, Tokenizer, anyio_backend, endpoint
 
 
 def result(message=None, finish="stop"):
@@ -68,6 +70,110 @@ def test_unsupported_or_invalid_rejected_before_generation(extra):
         response = TestClient(app).post("/v1/responses", json={"model": "test", "input": "Hi", **extra})
     assert response.status_code == 400, response.text
     assert response.json()["error"]["type"] == "invalid_request_error"
+    generate.assert_not_called()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("metadata", [
+    pytest.param({}, id="omitted"),
+    pytest.param({"phase": None}, id="null"),
+    pytest.param({"phase": "commentary"}, id="commentary"),
+    pytest.param({"phase": "final_answer"}, id="final-answer"),
+])
+async def test_refusal_output_message_replays_as_assistant_history(endpoint, stream, mixed, metadata):
+    refusal = "Прогноз для Ålesund не опубликован."
+    before, after = "The requested station was checked.", "Daily records are available."
+    parts = [{"type": "refusal", "refusal": refusal}]
+    if mixed:
+        parts = [{"type": "output_text", "text": before, "annotations": []}, *parts,
+                 {"type": "output_text", "text": after, "annotations": []}]
+    history = [
+        {"role": "user", "content": "Was there a forecast?"},
+        {"type": "message", "id": "msg_previous", "role": "assistant", "status": "completed",
+         "content": parts, **metadata},
+        {"role": "user", "content": "Summarize the exchange."},
+    ]
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/v1/responses", json={"model": "budget-http", "input": history, "stream": stream})
+
+    assert response.status_code == 200, response.text
+    record, = endpoint.client.records
+    expected = "\n".join((before, refusal, after)) if mixed else refusal
+    assert "<|im_start|>assistant\n" in record["prompt"]
+    assert record["prompt"].count(expected) == 1
+    if stream:
+        events = decoded_events(response)
+        assert events[-1]["type"] == "response.completed"
+        assert "".join(event["delta"] for event in events if event["type"] == "response.output_text.delta") == ANSWER
+        final = events[-1]["response"]
+    else:
+        final = response.json()
+    assert final["status"] == "completed"
+    assert final["output"][0]["content"][0]["text"] == ANSWER
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_phase_aware_template_receives_assistant_phase_in_history_order(endpoint, monkeypatch, stream):
+    from gateway import generation
+
+    tokenizer = Tokenizer()
+    phase_header = (
+        "{%- for message in messages if message.role == 'assistant' and message.phase is defined -%}"
+        "{{- '[phase=' ~ (message.phase | tojson) ~ ']\\n' -}}"
+        "{%- endfor -%}"
+    )
+    tokenizer.chat_template = phase_header + tokenizer.chat_template
+    tokenizer.template = tokenizer.template.environment.from_string(tokenizer.chat_template)
+    monkeypatch.setattr(generation.registry, "get_tokenizer_async",
+                        AsyncMock(return_value=(tokenizer, endpoint.path)))
+    refusal = "The registry did not have a forecast."
+    history = [
+        {"role": "user", "content": "What was available?"},
+        {"role": "assistant", "phase": "commentary", "content": "I checked the registry."},
+        {"role": "assistant", "content": "No phase was specified for this message."},
+        {"role": "assistant", "phase": None, "content": "This message has a null phase."},
+        {"role": "assistant", "phase": "final_answer", "content": [{"type": "refusal", "refusal": refusal}]},
+        {"role": "user", "content": "Summarize that exchange."},
+    ]
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/v1/responses", json={"model": "budget-http", "input": history, "stream": stream})
+
+    assert response.status_code == 200, response.text
+    record, = endpoint.client.records
+    assert record["prompt"].startswith('[phase="commentary"]\n[phase=null]\n[phase="final_answer"]\n')
+    assert record["prompt"].count(refusal) == 1
+
+
+@pytest.mark.parametrize(("role", "phase", "message"), [
+    ("user", "commentary", "Only assistant messages support phase"),
+    ("developer", None, "Only assistant messages support phase"),
+    ("assistant", True, "phase"),
+    ("assistant", "analysis", "phase"),
+])
+def test_invalid_phase_history_rejected_before_generation(role, phase, message):
+    history = [{"type": "message", "role": role, "content": "Some text.", "phase": phase}]
+    with patch("gateway.responses.generation.generate", AsyncMock()) as generate:
+        response = TestClient(app).post("/v1/responses", json={"model": "test", "input": history})
+    assert response.status_code == 400, response.text
+    assert message in response.json()["error"]["message"]
+    generate.assert_not_called()
+
+
+@pytest.mark.parametrize(("role", "part", "message"), [
+    ("user", {"type": "refusal", "refusal": "No forecast."}, "refusal is supported in assistant messages only"),
+    ("assistant", {"type": "refusal"}, "Refusal content must be a string"),
+    ("assistant", {"type": "refusal", "refusal": 12}, "Refusal content must be a string"),
+    ("assistant", {"type": "refusal", "refusal": "No forecast.", "text": "Other"}, "Unsupported refusal: text"),
+])
+def test_invalid_refusal_history_rejected_before_generation(role, part, message):
+    history = [{"type": "message", "role": role, "content": [part]}]
+    with patch("gateway.responses.generation.generate", AsyncMock()) as generate:
+        response = TestClient(app).post("/v1/responses", json={"model": "test", "input": history})
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["message"] == message
     generate.assert_not_called()
 
 
@@ -313,4 +419,55 @@ def test_mixed_text_tool_stream_can_be_replayed(backend):
         invalid = client.post("/v1/responses", json={"model": "test", "input": [
             *history[:4], {"role": "user", "content": "Ignore the pending calls"}]})
     assert invalid.status_code == 400
+    generate.assert_not_called()
+
+
+@pytest.mark.parametrize("strict", ["omitted", None, False])
+def test_function_best_effort_fallback_is_explicit_without_mutating_request(strict):
+    from gateway.responses import serialize_result
+    tool = {"type": "function", "name": "weather", "parameters": {"type": "object"}}
+    if strict != "omitted":
+        tool["strict"] = strict
+    request = ResponsesRequest(model="test", input="Weather?", tools=[tool])
+    original = request.model_dump()
+    chat = to_chat(request)
+    assert chat.tools[0]["function"]["strict"] is False
+    assert serialize_result(request, result())["tools"][0]["strict"] is False
+    assert request.model_dump() == original
+
+
+@pytest.mark.parametrize("parallel", [None, True, False])
+def test_parallel_tool_policy_is_forwarded_and_echoed(parallel):
+    from gateway.responses import serialize_result
+    request = ResponsesRequest(model="test", input="Weather?", parallel_tool_calls=parallel,
+        tools=[{"type": "function", "name": "weather", "strict": False}])
+    chat = to_chat(request)
+    assert chat.parallel_tool_calls is parallel
+    assert serialize_result(request, result())["parallel_tool_calls"] is (parallel is not False)
+
+
+def test_responses_null_stream_is_json():
+    with patch("gateway.responses.generation.generate", AsyncMock(return_value=result())) as generate:
+        response = TestClient(app).post("/v1/responses",
+            json={"model": "test", "input": "Hello", "stream": None})
+    assert response.status_code == 200, response.text
+    assert generate.call_args.args[0].stream is False
+
+
+@pytest.mark.parametrize("extra", [
+    {"temperature": -0.1}, {"temperature": 2.01}, {"temperature": "NaN"},
+    {"top_p": -0.01}, {"top_p": 1.01}, {"top_p": "Infinity"},
+])
+def test_responses_validates_sampling_fields_before_generation(extra):
+    from pydantic import ValidationError
+
+    payload = {"model": "test", "input": "Hello", **extra}
+    with pytest.raises(ValidationError) as error:
+        ResponsesRequest.model_validate(payload)
+    field = next(iter(extra))
+    assert error.value.errors()[0]["loc"] == (field,)
+    with patch("gateway.responses.generation.generate", AsyncMock(return_value=result())) as generate:
+        response = TestClient(app).post("/v1/responses", json=payload)
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
     generate.assert_not_called()

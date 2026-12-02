@@ -10,7 +10,8 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from .generation_metadata import GenerationOutput, metadata_of, resolve_finish_reason, log_completion
+from .generation_metadata import GenerationOutput, metadata_of, log_completion
+from .caller_stop import resolve_caller_stop_finish, truncate_at_caller_stop
 from .cpu_work import run_cpu
 from .context_errors import ContextLengthExceeded
 from .admission import AdmissionController
@@ -60,6 +61,7 @@ from .prompt import (
 )
 from .registry import ModelRegistry
 from .reasoning import (
+    ReasoningResult,
     load_reasoning_settings,
     check_thinking_output_room,
     minimum_thinking_output_tokens,
@@ -70,8 +72,10 @@ from .reasoning import (
 from .sanitizer import sanitize_generated_text, strip_prompt_echo
 from .schemas import ChatCompletionRequest
 from .settings import LOG_PROMPT_PREVIEW, logger
+from .tool_contract import validate_tool_events, validate_tool_output, validate_tool_request
 from .tool_parsers import extract_tool_calls
 from .triton_client import call_triton, call_triton_multimodal, call_triton_native_multimodal, call_triton_python_chat, stream_python_chat_to_openai, stream_tool_aware_multimodal_response, stream_tool_aware_native_multimodal_response, stream_tool_aware_response, stream_triton_multimodal_to_openai, stream_triton_native_multimodal_to_openai, stream_triton_to_openai
+from .triton_client import split_tool_reasoning
 from .vllm_media import (
     PdfEmbeddingContext,
     VllmMediaProcessingError,
@@ -92,6 +96,9 @@ admission = AdmissionController()
 async def generate(request: ChatCompletionRequest, *, context_mode: str | None = None) -> GenerationResult | GenerationStream:
     """Execute one generation with a single admission lease for either API."""
     set_request_model(request.model)
+    tool_policy = validate_tool_request(request.tools, request.tool_choice, request.parallel_tool_calls)
+    if tool_policy.require_call and request.response_format is not None and request.response_format.type != "text":
+        raise HTTPException(400, "Required function calls cannot be combined with structured output")
     model_path = registry.resolve(request.model)
     registry.validate_route(request.model, "chat", model_path)
     conversation = reclassify_media_content(build_conversation(request.messages))
@@ -118,16 +125,22 @@ async def generate(request: ChatCompletionRequest, *, context_mode: str | None =
         telemetry.admitted(lease.wait_seconds)
     try:
         result = await _generate(request, context_mode=context_mode)
+        if isinstance(result, GenerationStream):
+            result.events = validate_tool_events(result.events, tool_policy)
+            result.lease = lease
+            return result
+        completion = GenerationResult.from_chat(result)
+        validate_tool_output(
+            completion.message.get("tool_calls") or [], tool_policy,
+            finish_reason=completion.finish_reason,
+        )
     except BaseException as exc:
         if telemetry := get_generation_telemetry():
             telemetry.fail(exc)
         await lease.release()
         raise
-    if isinstance(result, GenerationStream):
-        result.lease = lease
-        return result
     await lease.release()
-    return GenerationResult.from_chat(result)
+    return completion
 
 
 def _estimate_media_context_tokens(media, media_settings) -> int:
@@ -977,14 +990,18 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
     engine_metadata = metadata_of(generated_text)
     raw_generated_text = GenerationOutput(strip_prompt_echo(prompt, generated_text), engine_metadata)
     log_completion(request.model, raw_generated_text, engine_metadata)
-    reasoning_result = await run_cpu(split_reasoning_output,
-        raw_generated_text,
-        reasoning_settings,
-    )
-    generated_text, _ = await run_cpu(sanitize_generated_text, reasoning_result.content)
+    if structured_response:
+        reasoning_result = ReasoningResult("", raw_generated_text, False)
+    elif tools:
+        reasoning_result = await run_cpu(split_tool_reasoning, raw_generated_text, reasoning_settings, final=True)
+    else:
+        reasoning_result = await run_cpu(split_reasoning_output, raw_generated_text, reasoning_settings)
+    generated_text, caller_stopped = await run_cpu(truncate_at_caller_stop, reasoning_result.content, request.stop)
+    if not structured_response and not tools:
+        generated_text, _ = await run_cpu(sanitize_generated_text, generated_text)
     tool_calls, remaining_text = (
-        await run_cpu(extract_tool_calls, generated_text, tools, tool_parser)
-        if tools
+        await run_cpu(extract_tool_calls, generated_text, tools, tool_parser, sanitize_prose=True)
+        if tools and not structured_response
         else ([], generated_text)
     )
     usage = await run_cpu(build_usage,
@@ -999,10 +1016,11 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
         reasoning_settings,
         reasoning_result,
     )
-    finish_reason = resolve_finish_reason(
+    finish_reason = resolve_caller_stop_finish(
         engine_metadata,
         token_limit_reached=completion_reached_token_limit(usage, sampling_parameters),
         tool_calls=bool(tool_calls),
+        caller_stopped=caller_stopped,
     )
     log_chat_response_debug(
         request,

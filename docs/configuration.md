@@ -486,8 +486,13 @@ and `max` renders 100. `none` turns thinking off unless
 allows it. The earlier DeepSeek-V4.1-Flash template still renders `medium` as 62.
 
 Responses accepts `reasoning.effort` and applies the same model-specific policy
-as Chat's `reasoning_effort`. Chat sampling also accepts `top_k` (`-1` or a positive integer) and
-`presence_penalty` (from `-2` to `2`); these are passed to generation.
+as Chat's `reasoning_effort`. Chat accepts `top_k` (`-1` or a positive integer),
+`presence_penalty` and `frequency_penalty` (both from `-2` to `2`), and up to
+four nonempty `stop` strings. An empty stop list uses the default behavior.
+Chat accepts `user`, `metadata`, `safety_identifier`, and `prompt_cache_key`
+for SDK compatibility. These fields do not change generation. Requests for
+unsupported behavior, such as multiple choices, logprobs, or stored
+completions, are rejected before inference.
 
 See the [paired Qwen3.6 requests](../examples/REQUEST_EXAMPLES.en.md#qwen36-27b-fp8-thinking-on-and-off)
 for generation on/off and visibility examples. Local template and request

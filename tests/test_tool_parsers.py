@@ -95,7 +95,7 @@ class ToolParserTests(unittest.TestCase):
 
         calls, content = extract_tool_calls(text, TOOLS)
 
-        self.assertEqual("Calling the tool.", content)
+        self.assertEqual("Calling the tool.\n", content)
         self.assertEqual("get_current_weather", calls[0]["function"]["name"])
         self.assertEqual(
             {"location": "London", "unit": "celsius"},
@@ -172,7 +172,7 @@ Europe/Moscow
 
         calls, content = extract_tool_calls(text, TOOLS, QWEN3_CODER_PARSER)
 
-        self.assertEqual("", content)
+        self.assertEqual("\n", content)
         self.assertEqual(
             ["get_current_weather", "get_time"],
             [call["function"]["name"] for call in calls],

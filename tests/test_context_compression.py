@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from decimal import Decimal
 from pathlib import Path
 import tempfile
 import unittest
@@ -16,12 +17,27 @@ from gateway.context_compression import (
     SUMMARY_MARKER,
     ContextCompressionSettings,
     SummaryGeneration,
+    _boundary_hashes,
+    _format_summary_source,
     build_summary_conversation,
     clear_context_summary_cache,
     load_context_compression_settings,
     prepare_conversation_context,
 )
 from gateway.schemas import ChatCompletionRequest
+
+
+def test_summary_keeps_exact_numbers_distinct_from_strings_in_tool_history():
+    def message(value):
+        return {"role": "assistant", "content": None, "tool_calls": [
+            {"type": "function", "function": {"name": "lookup", "arguments": {"amount": value}}},
+        ]}
+
+    number = "0.123456789012345678901"
+    exact = [message(Decimal(number))]
+    quoted = [message(number)]
+    assert f'"amount":{number}' in _format_summary_source(exact, 0)
+    assert _boundary_hashes(exact) != _boundary_hashes(quoted)
 
 
 class FakeTokenizer:
