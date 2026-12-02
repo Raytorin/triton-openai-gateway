@@ -12,8 +12,8 @@ ml-dtypes==0.5.4 \
     --hash=sha256:9ad459e99793fa6e13bd5b7e6792c8f9190b4e5a1b45c63aba14a4d0a7f1d5ff
 protobuf==6.33.6 \
     --hash=sha256:e9db7e292e0ab79dd108d7f1a94fe31601ce1ee3f7b79e0692043423020b0593
-python-rapidjson==1.25 \
-    --hash=sha256:d425190a9cc78f46f897d0efceddc094048ea08d584340a5830f48e186607f9c
+python-rapidjson==1.26 \
+    --hash=sha256:5cd0096f6f5be204d53c140fc831e166f8005e4015d9208258041c3931ece4e3
 qwen-vl-utils[decord]==0.0.14 \
     --hash=sha256:5e28657bfd031e56bd447c5901b58ddfc3835285ed100f4c56580e0ade054e96
 soundfile==0.14.0 \

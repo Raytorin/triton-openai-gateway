@@ -23,7 +23,7 @@ pydantic==2.14.1
 pymupdf==2.2
 pytest==9.2.0
 pytest-cov==7.1.0
-python-rapidjson==1.25
+python-rapidjson==1.26
 ruamel.yaml==0.19.1
 starlette==1.9.0
 tritonclient[grpc]==2.74.0
