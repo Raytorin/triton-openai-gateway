@@ -29,6 +29,6 @@ grpcio==1.84.0
 ml-dtypes==0.5.4
 protobuf==6.33.6
 prometheus-client==0.26.0
-python-rapidjson==1.25
+python-rapidjson==1.26
 starlette==1.9.0
 uvloop==0.23.0
