@@ -106,6 +106,8 @@ gateway:
       endpoint: http://otel-collector.observability.svc:4318/v1/traces
       sampleRatio: "0.05"
       serviceName: triton-openai-gateway
+  generationFirstTokenTimeoutSeconds: 120
+  generationIdleTimeoutSeconds: 60
   tokenizerTrustRemoteCode: true
   # Leave empty to create <watcherModelDir|TMP_ROOT|TMPDIR|/tmp>/models-active.
   modelsActiveDir: ""

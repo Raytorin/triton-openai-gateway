@@ -10,7 +10,7 @@ import math
 import time
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import aclosing, asynccontextmanager
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, nullcontext
 from typing import Any
 from urllib.parse import quote
 
@@ -31,6 +31,7 @@ from .generation_metadata import (
     GenerationMetadata, GenerationMetadataState, GenerationOutput, metadata_of,
     resolve_finish_reason, log_completion, GenerationMetadataError,
 )
+from .generation_timeouts import GenerationDeadlines
 from .debug import log_chat_response_debug
 from .multimodal import MediaPayload, MediaPayloads
 from .metrics import (
@@ -55,6 +56,8 @@ from .reasoning import (
 from .sanitizer import StreamingSanitizer, sanitize_generated_text, strip_prompt_echo
 from .schemas import ChatCompletionRequest
 from .settings import (
+    GENERATION_FIRST_TOKEN_TIMEOUT_SECONDS,
+    GENERATION_IDLE_TIMEOUT_SECONDS,
     REQUEST_TIMEOUT_SECONDS,
     STREAM_HOLDBACK_CHARS,
     TRITON_BASE_URL,
@@ -180,6 +183,7 @@ def _read_grpc_generation_metadata(item, state, expected):
         if len(values) != 1:
             raise GenerationMetadataError("Invalid generation metadata tensor from Triton")
         state.update_json(values[0])
+        return state.metadata
 
 
 def _read_http_generation_metadata(payload, state):
@@ -201,6 +205,7 @@ def _read_http_generation_metadata(payload, state):
             raise GenerationMetadataError("Invalid generation metadata tensor from Triton")
         value = value[0]
     state.update_json(value)
+    return state.metadata
 
 
 def _http_generation_payload(response):
@@ -219,6 +224,14 @@ def _check_generation_metadata(state, expected, *, stopped_locally=False):
 def _check_generation_delta(previous_metadata, has_text):
     if has_text and previous_metadata is not None and previous_metadata.finished:
         raise GenerationMetadataError("Triton continued text after terminal metadata")
+
+
+def _generation_deadlines(operation, model, transport, *, progress=False):
+    return GenerationDeadlines(
+        operation, model, transport, total=REQUEST_TIMEOUT_SECONDS,
+        first=GENERATION_FIRST_TOKEN_TIMEOUT_SECONDS if progress else None,
+        idle=GENERATION_IDLE_TIMEOUT_SECONDS if progress else None,
+    )
 
 
 
@@ -491,8 +504,9 @@ async def _stream_grpc_results(
     outputs: list[grpcclient.InferRequestedOutput],
     *,
     streaming: bool = False,
+    deadlines: GenerationDeadlines | None = None,
 ) -> AsyncIterator[grpcclient.InferResult]:
-    client = await get_grpc_client()
+    client = await (deadlines.wait(get_grpc_client) if deadlines else get_grpc_client())
     request_id = _new_triton_request_id(operation)
 
     async def request_iterator():
@@ -505,21 +519,36 @@ async def _stream_grpc_results(
 
     response_iterator = client.stream_infer(
         request_iterator(),
-        stream_timeout=REQUEST_TIMEOUT_SECONDS,
+        stream_timeout=(max(0, deadlines.total_at - deadlines.loop.time())
+                        if deadlines else REQUEST_TIMEOUT_SECONDS),
         headers=_request_headers(grpc=True),
     )
+    timer = deadlines.loop.call_at(deadlines.total_at, deadlines.expire_total) if deadlines else None
     completed = False
     if streaming:
         TRITON_STREAMS_ACTIVE.labels(model_name).inc()
     try:
         with triton_call(operation, model_name, "grpc"):
-            async for result, error in response_iterator:
+            responses = aiter(response_iterator)
+            while True:
+                try:
+                    result, error = await (deadlines.wait(anext, responses)
+                                           if deadlines else anext(responses))
+                except StopAsyncIteration:
+                    break
+                except AioRpcError as exc:
+                    if deadlines and exc.code() == StatusCode.DEADLINE_EXCEEDED:
+                        deadlines.fail("request_timeout")
+                    raise
                 if error is not None:
                     raise error
                 if result is not None:
-                    yield result
+                    with deadlines.delivering() if deadlines else nullcontext():
+                        yield result
         completed = True
     finally:
+        if timer is not None:
+            timer.cancel()
         if not completed:
             response_iterator.cancel()
             if streaming:
@@ -966,13 +995,15 @@ async def stream_triton_text_deltas(model_name, prompt, sampling_parameters, *, 
                                          **({"media": media} if media is not None else {}))
     outputs, metadata_expected = await _generation_outputs(model_name, inputs)
     metadata_state = _GenerationCallMetadata(visual=_has_visual_input(images, media))
+    deadlines = _generation_deadlines("generate-stream", model_name, "grpc", progress=True)
     try:
         async with _generation_results(metadata_state, _stream_grpc_results(
-            "generate-stream", model_name, inputs, outputs, streaming=True)) as results:
+            "generate-stream", model_name, inputs, outputs, streaming=True, deadlines=deadlines)) as results:
             async for item in results:
                 delta = "".join(_decode_numpy_strings(item.as_numpy("text_output")))
                 _check_generation_delta(metadata_state.metadata, bool(delta))
-                _read_grpc_generation_metadata(item, metadata_state, metadata_expected)
+                packet_metadata = _read_grpc_generation_metadata(item, metadata_state, metadata_expected)
+                deadlines.observe(bool(delta), packet_metadata)
                 if delta or metadata_expected:
                     metadata = metadata_state.metadata or (GenerationMetadata() if metadata_expected else None)
                     yield GenerationOutput(delta, metadata)
@@ -1000,6 +1031,58 @@ def _http_generation_parameters(sampling_parameters):
     return parameters
 
 
+async def _close_http_generation_response(response):
+    try:
+        await response.aclose()
+    except httpx.TransportError as exc:
+        # Keep the generation error when a broken connection fails to close.
+        log_event(logger, "triton.generation.connection_close_failed",
+                  "Unable to close the upstream generation connection",
+                  level=logging.WARNING, error_type=type(exc).__name__)
+
+
+@asynccontextmanager
+async def _timed_http_generation_stream(url, payload, deadlines):
+    client = get_http_client()
+    async with AsyncExitStack() as stack:
+        async def open_stream():
+            response = await stack.enter_async_context(
+                client.stream("POST", url, json=payload, headers=_request_headers()),
+            )
+            stack.push_async_callback(_close_http_generation_response, response)
+            return response
+
+        response = await deadlines.wait(open_stream)
+        # A paused downstream reader must not keep the upstream connection
+        # open beyond the absolute limit.
+        close_task = None
+
+        def close_at_deadline():
+            nonlocal close_task
+            deadlines.expire_total()
+            close_task = asyncio.create_task(_close_http_generation_response(response))
+
+        timer = deadlines.loop.call_at(deadlines.total_at, close_at_deadline)
+        try:
+            async with aclosing(_timed_http_generation_events(response, deadlines)) as events:
+                yield response, events
+        finally:
+            timer.cancel()
+            if close_task is not None:
+                await close_task
+
+
+async def _timed_http_generation_events(response, deadlines):
+    async with aclosing(iter_sse_json_events(response)) as events:
+        while True:
+            try:
+                event = await deadlines.wait(anext, events)
+            except StopAsyncIteration:
+                return
+            with deadlines.delivering():
+                yield event
+
+
 async def stream_triton_http_text_deltas(model_name, prompt, sampling_parameters):
     """Forward HTTP wire deltas and retain terminal engine metadata.
 
@@ -1012,16 +1095,15 @@ async def stream_triton_http_text_deltas(model_name, prompt, sampling_parameters
     if metadata_expected:
         payload["return_generation_metadata"] = True
     state = _GenerationCallMetadata()
+    deadlines = _generation_deadlines("generate-stream", model_name, "http", progress=True)
     with state, triton_call("generate-stream", model_name, "http"):
-        async with get_http_client().stream(
-            "POST", url, json=payload, headers=_request_headers(),
-        ) as response:
+        async with _timed_http_generation_stream(url, payload, deadlines) as (response, events):
             if response.status_code != 200:
-                error_text = (await response.aread()).decode("utf-8", errors="replace")
+                error_text = (await deadlines.wait(response.aread)).decode("utf-8", errors="replace")
                 if context_error := backend_context_length_error(error_text):
                     raise context_error
                 raise HTTPException(502, "Triton generation stream failed")
-            async for event in iter_sse_json_events(response):
+            async for event in events:
                 if not isinstance(event, dict):
                     raise GenerationMetadataError("Invalid generation stream event from Triton")
                 if "error" in event:
@@ -1030,8 +1112,8 @@ async def stream_triton_http_text_deltas(model_name, prompt, sampling_parameters
                     raise HTTPException(502, "Triton generation stream failed")
                 delta = strip_prompt_echo(prompt, extract_text_output(event))
                 _check_generation_delta(state.metadata, bool(delta))
-                if metadata_expected:
-                    _read_http_generation_metadata(event, state)
+                packet_metadata = _read_http_generation_metadata(event, state) if metadata_expected else None
+                deadlines.observe(bool(delta), packet_metadata)
                 metadata = state.metadata or (GenerationMetadata() if metadata_expected else None)
                 if delta or metadata_expected:
                     yield GenerationOutput(delta, metadata)
@@ -1054,6 +1136,7 @@ async def call_triton_multimodal(
     )
     outputs, metadata_expected = await _generation_outputs(model_name, inputs)
     metadata_state = _GenerationCallMetadata(visual=_has_visual_input(images, media))
+    deadlines = _generation_deadlines("generate", model_name, "grpc")
     last_text = ""
 
     try:
@@ -1062,6 +1145,7 @@ async def call_triton_multimodal(
             model_name,
             inputs,
             outputs,
+            deadlines=deadlines,
         )) as results:
             async for item in results:
                 _read_grpc_generation_metadata(item, metadata_state, metadata_expected)
@@ -1137,6 +1221,7 @@ async def stream_triton_multimodal_to_openai(
     )
     role_sent = True
 
+    deadlines = _generation_deadlines("generate-stream", request.model, "grpc", progress=True)
     try:
         async with _generation_results(metadata_state,
             _stream_grpc_results(
@@ -1145,12 +1230,14 @@ async def stream_triton_multimodal_to_openai(
                 inputs,
                 outputs,
                 streaming=True,
+                deadlines=deadlines,
             )
         ) as results:
             async for item in results:
                 text_chunks = _decode_numpy_strings(item.as_numpy("text_output"))
                 _check_generation_delta(metadata_state.metadata, any(text_chunks))
-                _read_grpc_generation_metadata(item, metadata_state, metadata_expected)
+                packet_metadata = _read_grpc_generation_metadata(item, metadata_state, metadata_expected)
+                deadlines.observe(any(text_chunks), packet_metadata)
                 if caller_stopped:
                     continue
                 for text_chunk in text_chunks:
@@ -1490,7 +1577,6 @@ async def stream_triton_to_openai(
     emitted_text = ""
     emitted_reasoning = ""
     raw_generated_text = ""
-    role_sent = False
     stop_requested = False
     caller_stopped = False
     generate_stream_url = f"{TRITON_BASE_URL}/v2/models/{quote(request.model, safe='')}/generate_stream"
@@ -1508,15 +1594,14 @@ async def stream_triton_to_openai(
     if metadata_expected:
         payload["return_generation_metadata"] = True
 
+    yield sse_event(
+        build_openai_chunk(response_id, created, request.model, {"role": "assistant"})
+    )
+    deadlines = _generation_deadlines("generate-stream", request.model, "http", progress=True)
     with metadata_state, triton_call("generate-stream", request.model, "http"):
-        async with get_http_client().stream(
-            "POST",
-            generate_stream_url,
-            json=payload,
-            headers=_request_headers(),
-        ) as response:
+        async with _timed_http_generation_stream(generate_stream_url, payload, deadlines) as (response, events):
             if response.status_code != 200:
-                error_text = await response.aread()
+                error_text = await deadlines.wait(response.aread)
                 if context_error := backend_context_length_error(error_text.decode("utf-8", errors="replace")):
                     raise context_error
                 raise HTTPException(
@@ -1527,17 +1612,7 @@ async def stream_triton_to_openai(
                     ),
                 )
 
-            yield sse_event(
-                build_openai_chunk(
-                    response_id,
-                    created,
-                    request.model,
-                    {"role": "assistant"},
-                )
-            )
-            role_sent = True
-
-            async for event in iter_sse_json_events(response):
+            async for event in events:
                 if not isinstance(event, dict):
                     raise GenerationMetadataError("Invalid generation stream event from Triton")
                 if "error" in event:
@@ -1550,8 +1625,8 @@ async def stream_triton_to_openai(
 
                 event_text = strip_prompt_echo(prompt, extract_text_output(event))
                 _check_generation_delta(metadata_state.metadata, bool(event_text))
-                if metadata_expected:
-                    _read_http_generation_metadata(event, metadata_state)
+                packet_metadata = _read_http_generation_metadata(event, metadata_state) if metadata_expected else None
+                deadlines.observe(bool(event_text), packet_metadata)
                 if caller_stopped:
                     continue
                 if metadata_expected:
@@ -1575,17 +1650,6 @@ async def stream_triton_to_openai(
                     emitted_reasoning,
                     final=False,
                 )
-
-                if not role_sent:
-                    yield sse_event(
-                        build_openai_chunk(
-                            response_id,
-                            created,
-                            request.model,
-                            {"role": "assistant"},
-                        )
-                    )
-                    role_sent = True
 
                 if reasoning_delta:
                     yield sse_event(
@@ -1708,8 +1772,10 @@ async def call_triton(model_name: str, prompt: str, sampling_parameters: dict[st
     if metadata_expected:
         payload["return_generation_metadata"] = True
 
+    deadlines = _generation_deadlines("generate", model_name, "http")
     with metadata_state, triton_call("generate", model_name, "http"):
-        response = await get_http_client().post(
+        response = await deadlines.wait(
+            get_http_client().post,
             generate_url,
             json=payload,
             headers=_request_headers(),
@@ -1770,8 +1836,10 @@ async def call_triton_python_chat(
         payload["inputs"].append({"name": "return_generation_metadata", "shape": [1], "datatype": "BOOL", "data": [True]})
         payload["outputs"].append({"name": "generation_metadata"})
 
+    deadlines = _generation_deadlines("python-chat", model_name, "http")
     with metadata_state, triton_call("python-chat", model_name, "http"):
-        response = await get_http_client().post(
+        response = await deadlines.wait(
+            get_http_client().post,
             infer_url,
             json=payload,
             headers=_request_headers(),

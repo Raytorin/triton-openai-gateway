@@ -15,6 +15,7 @@ from fastapi.responses import StreamingResponse
 
 from .admission import AdmissionLease
 from .context_errors import ContextLengthExceeded
+from .generation_timeouts import GenerationTimeout
 
 
 @dataclass
@@ -78,7 +79,7 @@ async def backend_events(source: AsyncIterator[str]) -> AsyncIterator[Generation
 
 def stream_error_payload(exc: Exception) -> dict[str, Any]:
     """Build a public stream error without forwarding backend diagnostics."""
-    if isinstance(exc, ContextLengthExceeded):
+    if isinstance(exc, (ContextLengthExceeded, GenerationTimeout)):
         return exc.error
     client_error = isinstance(exc, HTTPException) and exc.status_code < 500
     kind = "invalid_request_error" if client_error else "server_error"

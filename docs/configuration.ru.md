@@ -574,10 +574,20 @@ Thinking должен быть разрешён в `gateway.json` (`hidden` ил
 | `WATCHER_CLEANUP_INTERVAL_SECONDS` | `30` | Минимальный интервал между попытками очистки одной копии |
 | `WATCHER_PROC_ROOT` | `/proc` | Точка монтирования полных сведений о процессах контейнера для защиты используемых копий |
 | `GATEWAY_PORT` | `8080` | Порт FastAPI |
-| `REQUEST_TIMEOUT_SECONDS` | `600` | Таймаут upstream-запроса |
+| `REQUEST_TIMEOUT_SECONDS` | `600` | Максимальная длительность вызова генерации в Triton. Для остальных вызовов сохраняется таймаут обращения к Triton. В Helm `gateway.requestTimeoutSeconds` |
+| `GATEWAY_GENERATION_FIRST_TOKEN_TIMEOUT_SECONDS` | `120` | Время ожидания первого токена с учётом очереди в Triton и обработки входа моделью. В Helm `gateway.generationFirstTokenTimeoutSeconds` |
+| `GATEWAY_GENERATION_IDLE_TIMEOUT_SECONDS` | `60` | Максимальная пауза после первого токена. Каждый новый токен запускает отсчёт заново. В Helm `gateway.generationIdleTimeoutSeconds` |
 | `GATEWAY_MAX_REQUEST_BODY_BYTES` | `268435456` | Максимальный размер HTTP request body |
 | `TOKENIZER_PRELOAD` | `true` | Предзагрузка tokenizer активных моделей |
 | `TOKENIZER_TRUST_REMOTE_CODE` | `true` | Разрешение remote code токенайзера |
+
+Лимиты задаются в секундах конечными положительными числами. Общий лимит
+отсчитывается с момента вызова Triton и действует до конца генерации. Лимит
+первого токена подбирайте с учётом самых длинных входов и очереди в Triton.
+Лимиты первого токена и паузы действуют, когда backend сообщает о ходе генерации.
+Лимит паузы учитывает ожидание новых токенов от Triton. Время передачи
+уже полученных данных клиенту в него не входит.
+Если backend отдаёт только готовый результат, действует общий лимит.
 
 ### Watchdog Gateway
 

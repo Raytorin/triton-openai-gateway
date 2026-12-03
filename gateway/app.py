@@ -33,6 +33,7 @@ from .generation_telemetry import (
     get_generation_telemetry,
     observe_generation_usage,
 )
+from .generation_timeouts import GenerationTimeout
 from .metrics import EMBEDDING_BATCH_SIZE, RERANK_STRATEGY_SELECTIONS, metrics_response
 from .multimodal import extract_media_payloads, reclassify_media_content
 from .observability import RequestContextMiddleware, log_event, set_request_model
@@ -115,7 +116,7 @@ async def log_http_exception(_request, exc: HTTPException):
         detail=str(exc.detail),
     )
     is_audio_route = get_route_path(_request.scope) == AUDIO_TRANSCRIPTIONS_PATH
-    if isinstance(exc, (ContextLengthExceeded, AudioTranscriptionError)):
+    if isinstance(exc, (ContextLengthExceeded, AudioTranscriptionError, GenerationTimeout)):
         content = {"error": exc.error}
     elif is_audio_route or _request.url.path in {"/responses", "/v1/responses"}:
         error_type = "invalid_request_error" if exc.status_code < 500 else "server_error"
