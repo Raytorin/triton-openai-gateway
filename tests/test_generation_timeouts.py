@@ -60,7 +60,9 @@ async def test_prefill_and_textless_token_progress_use_separate_limits(monkeypat
                              (0, metadata(5, finished=True))])
     assert len(await grpc_results(client)) == 6
     assert not client.cancelled
-    assert 0 < client.stream_timeout <= 0.8
+    assert client.stream_timeout > 0
+    # The remaining budget subtracts two monotonic timestamps.
+    assert client.stream_timeout <= 0.8 + 1e-9
 
 
 @run_async
