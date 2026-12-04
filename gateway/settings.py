@@ -3,6 +3,7 @@
 
 import logging
 import os
+from math import isfinite
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -51,7 +52,25 @@ MODELS_ACTIVE_DIR = Path(
         str(Path(_WATCHER_MODEL_DIR) / "models-active"),
     )
 )
-REQUEST_TIMEOUT_SECONDS = float(os.environ.get("REQUEST_TIMEOUT_SECONDS", "600"))
+
+
+def _positive_timeout_seconds(name: str, default: str) -> float:
+    try:
+        value = float(os.environ.get(name, default))
+    except ValueError:
+        raise ValueError(f"{name} must be a finite positive number of seconds") from None
+    if not isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a finite positive number of seconds")
+    return value
+
+
+REQUEST_TIMEOUT_SECONDS = _positive_timeout_seconds("REQUEST_TIMEOUT_SECONDS", "600")
+GENERATION_FIRST_TOKEN_TIMEOUT_SECONDS = _positive_timeout_seconds(
+    "GATEWAY_GENERATION_FIRST_TOKEN_TIMEOUT_SECONDS", "120",
+)
+GENERATION_IDLE_TIMEOUT_SECONDS = _positive_timeout_seconds(
+    "GATEWAY_GENERATION_IDLE_TIMEOUT_SECONDS", "60",
+)
 EMBEDDING_MAX_CONCURRENCY = max(
     int(os.environ.get("GATEWAY_EMBEDDING_MAX_CONCURRENCY", "8")),
     1,

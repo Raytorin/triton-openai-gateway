@@ -309,3 +309,25 @@ Keep startup and liveness pointed at the server process. A failed readiness
 probe removes the pod from normal Service routing, including its management
 routes if they use the same Service. Use direct pod access for operator
 requests while the pod is unready.
+
+## Gateway generation timeouts
+
+When a generation limit expires, the gateway cancels the gRPC call or closes
+the HTTP connection to Triton and logs
+`triton.generation.timeout` with the model, operation, transport, elapsed time in
+`elapsed_seconds`, and the timeout reason in `reason`.
+
+| Reason | Meaning |
+| --- | --- |
+| `first_token_timeout` | Generation did not produce a token within the first-token limit |
+| `generation_idle_timeout` | Generation stopped producing new tokens after making progress |
+| `request_timeout` | The generation call reached its total duration limit |
+
+Triton forwards gRPC cancellation to compatible backends. Closing an HTTP
+connection bounds the gateway's wait. Engine cancellation over this transport
+depends on the upstream implementation.
+
+Allow headroom for gateway queueing and preprocessing when setting total
+timeouts in clients and proxies. For SSE, also allow enough time for the first
+event and pauses between events. The gateway may buffer early tokens before
+sending them to clients. See [Gateway and transport settings](configuration.md#gateway-and-transport).

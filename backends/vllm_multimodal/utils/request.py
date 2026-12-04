@@ -112,9 +112,12 @@ class GenerateRequest(RequestBase):
         supported_loras: Optional[List[str]] = None,
         model_name: str = "",
         prompt_preparer: Callable | None = None,
+        *,
+        before_submit: Callable | None = None,
     ):
         super().__init__(request, executor_callback, output_dtype, logger, model_name)
         self.prompt_preparer = prompt_preparer
+        self.before_submit = before_submit
         self.vision_usage = None
         # Attributes for generate requests
         if lora_repository is not None:
@@ -292,6 +295,9 @@ class GenerateRequest(RequestBase):
             lora_local_path = self.lora_repository[lora_name]
             lora_request = LoRARequest(lora_id, lora_int_id, lora_local_path)
 
+        if self.before_submit is not None:
+            # The preparation worker has released its media slot at this point.
+            await self.before_submit()
         response_iterator = self.executor_callback(
             prompt, sampling_params, self.id, lora_request=lora_request
         )
@@ -333,7 +339,7 @@ class GenerateRequest(RequestBase):
                     )
                     completion_logged = True
                 yield response
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, GeneratorExit):
             status = "cancelled"
             raise
         except BaseException as exc:
@@ -350,6 +356,8 @@ class GenerateRequest(RequestBase):
             )
             raise
         finally:
+            if close := getattr(response_iterator, "aclose", None):
+                await close()
             log_event(
                 self.logger,
                 "request.finished",
@@ -482,7 +490,9 @@ class GenerateRequest(RequestBase):
                         logprob_d_py[token_id] = {
                             "logprob": logprob_vllm.logprob,
                             "rank": logprob_vllm.rank,
-                            "decoded_token": logprob_vllm.decoded_token,
+                            "decoded_token": (
+                                logprob_vllm.decoded_token
+                            ),
                         }
                     logprobs_py.append(logprob_d_py)
                 logprobs.append(json.dumps(logprobs_py).encode("utf-8"))

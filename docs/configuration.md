@@ -568,10 +568,19 @@ set the corresponding environment variables.
 | `WATCHER_CLEANUP_INTERVAL_SECONDS` | `30` | Minimum interval between cleanup attempts for one copy |
 | `WATCHER_PROC_ROOT` | `/proc` | Process inventory mount used to protect in-use copies; use a complete container inventory |
 | `GATEWAY_PORT` | `8080` | FastAPI listen port |
-| `REQUEST_TIMEOUT_SECONDS` | `600` | Upstream request timeout |
+| `REQUEST_TIMEOUT_SECONDS` | `600` | Maximum duration of a generation call to Triton. Also the existing upstream transport timeout for calls other than generation. Helm `gateway.requestTimeoutSeconds` |
+| `GATEWAY_GENERATION_FIRST_TOKEN_TIMEOUT_SECONDS` | `120` | Maximum wait for the first generated token, including Triton queueing and prefill. Helm `gateway.generationFirstTokenTimeoutSeconds` |
+| `GATEWAY_GENERATION_IDLE_TIMEOUT_SECONDS` | `60` | Maximum pause after the first generated token. New tokens reset this timer. Helm `gateway.generationIdleTimeoutSeconds` |
 | `GATEWAY_MAX_REQUEST_BODY_BYTES` | `268435456` | Maximum HTTP request body |
 | `TOKENIZER_PRELOAD` | `true` | Preload active tokenizers at startup |
 | `TOKENIZER_TRUST_REMOTE_CODE` | `true` | Allow model tokenizer remote code |
+
+These limits use finite positive values in seconds. The total starts when the
+gateway calls Triton and stays fixed while tokens arrive. Configure the first-token
+limit for the longest expected inputs, including time spent waiting inside Triton.
+The first-token and idle limits apply when the backend reports generation
+progress. The idle limit excludes time spent delivering buffered output to the
+client. A backend that returns only a completed result uses the total limit.
 
 ### Gateway Watchdog
 

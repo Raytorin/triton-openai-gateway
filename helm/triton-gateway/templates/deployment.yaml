@@ -84,6 +84,10 @@ spec:
               value: {{ .Values.gateway.port | quote }}
             - name: REQUEST_TIMEOUT_SECONDS
               value: {{ .Values.gateway.requestTimeoutSeconds | quote }}
+            - name: GATEWAY_GENERATION_FIRST_TOKEN_TIMEOUT_SECONDS
+              value: {{ .Values.gateway.generationFirstTokenTimeoutSeconds | quote }}
+            - name: GATEWAY_GENERATION_IDLE_TIMEOUT_SECONDS
+              value: {{ .Values.gateway.generationIdleTimeoutSeconds | quote }}
             - name: GATEWAY_MAX_REQUEST_BODY_BYTES
               value: {{ .Values.gateway.maxRequestBodyBytes | quote }}
             - name: TOKENIZER_PRELOAD
