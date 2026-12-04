@@ -45,6 +45,7 @@ class ResponsesRequest(BaseModel):
     tool_choice: Any | None = None
     parallel_tool_calls: StrictBool | None = None
     text: dict[str, Any] | None = None
+    include: list[str] | None = None
     reasoning: ResponsesReasoning | None = None
     metadata: dict[str, str] | None = None
     lora_name: str | None = None
@@ -71,6 +72,26 @@ def required_string(value: dict, name: str) -> str:
     if not isinstance(result, str) or not result:
         reject(f"{name} must be a nonempty string")
     return result
+
+
+def _tool_output_content(output: Any) -> str | list[dict[str, str]]:
+    if isinstance(output, str):
+        return output
+    if not isinstance(output, list):
+        reject("function_call_output.output must be a string or list of input_text parts")
+    parts = []
+    for part in output:
+        if not isinstance(part, dict) or part.get("type") != "input_text":
+            reject("Only input_text parts are supported in function_call_output.output")
+        only_keys(part, {"type", "text"}, "function_call_output output part")
+        if not isinstance(part.get("text"), str):
+            reject("Text content must be a string")
+        parts.append({"type": "text", "text": part["text"]})
+    return parts
+
+
+def _assistant_content_parts(content: Any) -> list[dict]:
+    return [{"type": "text", "text": content}] if isinstance(content, str) else content
 
 
 def input_messages(request: ResponsesRequest) -> list[ChatMessage]:
@@ -104,15 +125,18 @@ def input_messages(request: ResponsesRequest) -> list[ChatMessage]:
             call_id = required_string(item, "call_id")
             if call_id not in pending:
                 reject("function_call_output requires a preceding unmatched function_call with the same call_id")
-            if not isinstance(item.get("output"), str):
-                reject("Only string function_call_output.output is supported")
+            content = _tool_output_content(item.get("output"))
             pending.remove(call_id)
-            messages.append(ChatMessage(role="tool", content=item["output"], tool_call_id=call_id))
+            messages.append(ChatMessage(role="tool", content=content, tool_call_id=call_id))
         elif kind == "message":
             only_keys(item, {"type", "id", "role", "content", "status", "phase"}, kind)
-            if pending:
-                reject("Function calls must have outputs before the next message")
             role = item.get("role")
+            # A single Responses turn can emit assistant prose after a function
+            # call. Keep it in the Chat turn carrying those outstanding calls.
+            assistant = (messages[-1] if pending and role == "assistant"
+                         and getattr(messages[-1], "tool_calls", None) else None)
+            if pending and assistant is None:
+                reject("Function calls must have outputs before the next message")
             if role not in {"system", "developer", "user", "assistant"}:
                 reject("Unsupported input message role")
             content = item.get("content")
@@ -155,7 +179,16 @@ def input_messages(request: ResponsesRequest) -> list[ChatMessage]:
             if "phase" in item and role != "assistant":
                 reject("Only assistant messages support phase")
             phase = {"phase": item["phase"]} if "phase" in item else {}
-            messages.append(ChatMessage(role="system" if role == "developer" else role, content=content, **phase))
+            message = ChatMessage(role="system" if role == "developer" else role, content=content, **phase)
+            if assistant is None:
+                messages.append(message)
+            else:
+                if "phase" in phase:
+                    if "phase" in assistant.model_fields_set and assistant.phase != message.phase:
+                        reject("Assistant content accompanying a function call must use a consistent phase")
+                    assistant.phase = message.phase
+                assistant.content = (content if assistant.content is None else
+                    _assistant_content_parts(assistant.content) + _assistant_content_parts(content))
         else:
             reject(f"Unsupported Responses input item: {kind}")
     if pending:
@@ -166,17 +199,18 @@ def input_messages(request: ResponsesRequest) -> list[ChatMessage]:
 
 
 def normalized_function_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
-    """Report the actual best-effort fallback without modifying caller data.
+    """Keep explicit strict tools and normalize the default without mutating input.
 
-    Strict generation is unavailable. Explicit strict=true is kept here so
-    request validation rejects it; omitted/null strict becomes explicit false
-    both in the model request and in every serialized response snapshot.
+    Omitted or null strict remains best-effort both in the model request and in
+    every serialized response snapshot.
     """
     return [{**tool, "strict": False} if tool.get("strict") is None else dict(tool)
             for tool in tools or []]
 
 
 def to_chat(request: ResponsesRequest) -> ChatCompletionRequest:
+    if request.include:
+        reject("Nonempty include is not supported")
     for name in ("store", "background", "previous_response_id", "conversation"):
         value = getattr(request, name)
         if (value is True if name in {"store", "background"} else value is not None):
@@ -197,8 +231,6 @@ def to_chat(request: ResponsesRequest) -> ChatCompletionRequest:
             reject("Function description must be a string")
         if tool.get("strict") is not None and type(tool["strict"]) is not bool:
             reject("Function strict must be a boolean")
-        if tool.get("strict") is True:
-            reject("Strict function argument validation is not supported; use text.format for constrained JSON output")
         tools.append({"type": "function", "function": {k: v for k, v in tool.items() if k != "type"}})
     choice = request.tool_choice
     if isinstance(choice, dict):
@@ -241,11 +273,16 @@ def new_id(prefix: str) -> str:
 
 
 def usage_object(usage: dict[str, Any]) -> dict[str, Any]:
+    cached_tokens = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
     return {**{key: usage[key] for key in ("vision_usage", "vision_context_reservation") if key in usage},
         "input_tokens": usage.get("prompt_tokens", 0),
         "output_tokens": usage.get("completion_tokens", 0),
         "total_tokens": usage.get("total_tokens", 0),
-        "input_tokens_details": {"cached_tokens": usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)},
+        "input_tokens_details": {"cached_tokens": cached_tokens if cached_tokens is not None else 0,
+            "cached_tokens_source": "backend" if cached_tokens is not None else "unavailable",
+            # The OpenAI shape requires both counters. Triton exposes prefix hits,
+            # but it does not report the number of cache writes in this contract.
+            "cache_write_tokens": 0, "cache_write_tokens_source": "unavailable"},
         "output_tokens_details": {"reasoning_tokens": usage.get("completion_tokens_details", {}).get("reasoning_tokens", 0)}}
 
 

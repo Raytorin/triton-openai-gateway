@@ -3,12 +3,14 @@
 
 """Request policy and decoded model calls must agree across API adapters."""
 import copy
+import asyncio
 import json
 
 from fastapi import HTTPException
 import pytest
 
 from gateway.tool_parsers import extract_tool_calls
+from gateway.generation_types import GenerationEvent
 
 
 TOOLS = [{"type": "function", "function": {
@@ -96,19 +98,128 @@ def test_successful_call_requires_json_object_arguments(arguments):
 
 
 def test_non_strict_arguments_are_not_claimed_to_be_schema_enforced():
-    # Best-effort functions may have schema-invalid arguments. Strict=true
-    # is rejected before generation rather than pretending validation forces it.
     call = {"id": "call_a", "type": "function", "function": {"name": "weather", "arguments": '{"city":7,"extra":true}'}}
     check([call], policy())
 
 
-def test_strict_true_is_rejected_before_backend_execution():
+def strict_tools(parameters=None):
     tools = copy.deepcopy(TOOLS)
     tools[0]["function"]["strict"] = True
+    if parameters is not None:
+        tools[0]["function"]["parameters"] = parameters
+    return tools
+
+
+def call(arguments, name="weather", *, index=None):
+    result = {"id": f"call_{name}", "type": "function", "function": {"name": name, "arguments": arguments}}
+    if index is not None:
+        result["index"] = index
+    return result
+
+
+def test_strict_true_accepts_matching_arguments():
+    tools = strict_tools()
+    check([call('{"city":"Paris"}')], policy(tools))
+    assert tools == strict_tools()
+
+
+def test_strict_true_without_parameters_accepts_only_empty_arguments():
+    request_policy = policy([{"type": "function", "function": {"name": "clock", "strict": True}}])
+    check([call("{}", "clock")], request_policy)
     with pytest.raises(HTTPException) as caught:
-        policy(tools)
+        check([call('{"extra":true}', "clock")], request_policy)
+    assert caught.value.status_code == 502
+
+
+@pytest.mark.parametrize("arguments", ['{"city":7}', '{"city":"Paris","extra":true}', '{}', '{"city":"private text'])
+@pytest.mark.parametrize("finish", ["tool_calls", "length"])
+def test_strict_true_rejects_mismatched_or_incomplete_arguments_without_exposing_values(arguments, finish):
+    with pytest.raises(HTTPException) as caught:
+        check([call(arguments)], policy(strict_tools()), finish=finish)
+    assert caught.value.status_code == 502
+    assert caught.value.error["code"] == "invalid_tool_output"
+    assert "private text" not in caught.value.detail
+
+
+@pytest.mark.parametrize("parameters", [
+    {"type": "object"},
+    {"type": "object", "additionalProperties": False, "properties": {"city": {"type": "string"}}},
+    {"type": "object", "additionalProperties": False, "properties": {
+        "city": {"type": "string", "pattern": ".*"}}, "required": ["city"]},
+    {"type": "object", "additionalProperties": False, "properties": {
+        "city": {"$ref": "https://example.com/schema"}}, "required": ["city"]},
+    {"type": "object", "additionalProperties": False, "properties": {
+        "city": {"$ref": "#/$defs/missing"}}, "required": ["city"]},
+    {"type": "object", "additionalProperties": False, "properties": {
+        "city": {"$ref": "#/$defs/city"}}, "required": ["city"],
+        "$defs": {"city": {"anyOf": [{"$ref": "#/$defs/city"}, {"type": "string"}]}}},
+])
+def test_invalid_or_unsupported_strict_schema_is_rejected_before_inference(parameters):
+    with pytest.raises(HTTPException) as caught:
+        policy(strict_tools(parameters))
     assert caught.value.status_code == 400
+    assert caught.value.error["param"] == "tools"
+    assert caught.value.error["code"] == "invalid_tool_schema"
     assert "strict" in str(caught.value.detail).lower()
+
+
+def test_strict_schema_preserves_exact_decimal_and_resolves_local_nested_schema():
+    tools = strict_tools({
+        "type": "object", "additionalProperties": False,
+        "properties": {"city": {"$ref": "#/$defs/point"}}, "required": ["city"],
+        "$defs": {"point": {
+            "type": "object", "additionalProperties": False,
+            "properties": {
+                "x": {"type": "number", "const": 0.1},
+                "y": {"type": ["integer", "null"], "minimum": 2},
+            },
+            "required": ["x", "y"],
+        }},
+    })
+    request_policy = policy(tools)
+    check([call('{"city":{"x":0.100000,"y":2.0}}')], request_policy)
+    with pytest.raises(HTTPException):
+        check([call('{"city":{"x":0.1000000000000000000000001,"y":2.0}}')], request_policy)
+    with pytest.raises(HTTPException):
+        check([call('{"city":{"x":0.1,"y":2.1}}')], request_policy)
+
+
+@pytest.mark.parametrize("parameter, value, expected", [
+    ({"$ref": "#/$defs/quantity~1limit"}, "2", 2),
+    ({"enum": [2, "two"]}, "2", 2),
+    ({"enum": [2, "2"]}, "2", "2"),
+    ({"const": True}, "true", True),
+    ({"type": ["integer", "null"]}, "2.0", 2.0),
+])
+def test_qwen_strict_parameter_types_follow_local_schema(parameter, value, expected):
+    tools = strict_tools({
+        "type": "object", "additionalProperties": False,
+        "properties": {"city": parameter}, "required": ["city"],
+        "$defs": {"quantity/limit": {"type": "integer"}},
+    })
+    parsed, _ = extract_tool_calls(f"<function=weather><parameter=city>{value}</parameter></function>", tools)
+    check(parsed, policy(tools), finish="tool_calls")
+    argument = json.loads(parsed[0]["function"]["arguments"])["city"]
+    assert type(argument) is type(expected)
+    assert argument == expected
+
+
+def test_strict_schema_allows_structural_recursion():
+    tools = strict_tools({
+        "type": "object", "additionalProperties": False,
+        "properties": {"city": {"anyOf": [{"type": "null"}, {"$ref": "#"}]}}, "required": ["city"],
+    })
+    check([call('{"city":{"city":null}}')], policy(tools))
+
+
+def test_strict_schema_fails_closed_when_validation_work_is_exhausted(monkeypatch):
+    from gateway import tool_contract
+
+    monkeypatch.setattr(tool_contract, "_MAX_STRICT_VALIDATION_STEPS", 2)
+    with pytest.raises(HTTPException) as caught:
+        check([call('{"city":"Paris"}')], policy(strict_tools()))
+    assert caught.value.status_code == 502
+    assert caught.value.error["code"] == "invalid_tool_output"
 
 
 @pytest.mark.parametrize("strict", [False, None])
@@ -172,6 +283,72 @@ class EventSource:
 
     async def aclose(self):
         self.closed = True
+
+
+def event(delta=None, finish_reason=None):
+    return GenerationEvent("response-a", 1, "fixture-model", delta or {}, finish_reason)
+
+
+def test_strict_stream_buffers_all_call_indices_and_keeps_text_live():
+    from gateway.tool_contract import validate_tool_events
+
+    tools = strict_tools() + [{"type": "function", "function": {"name": "clock"}}]
+
+    async def consume():
+        source = EventSource([
+            event({"tool_calls": [call('{"city":', index=0)]}),
+            event({"content": "Looking it up.", "tool_calls": [call("{}", "clock", index=1)]}),
+            event({"tool_calls": [{"index": 0, "function": {"arguments": '"Paris"}'}}]}),
+            event(finish_reason="tool_calls"),
+        ])
+        stream = validate_tool_events(source, policy(tools))
+        events = [chunk async for chunk in stream]
+        assert source.closed
+        assert [chunk.delta for chunk in events] == [
+            {"content": "Looking it up."},
+            {"tool_calls": [call('{"city":"Paris"}', index=0), call("{}", "clock", index=1)]},
+            {},
+        ]
+        assert events[-1].finish_reason == "tool_calls"
+
+    asyncio.run(consume())
+
+
+@pytest.mark.parametrize("finish_reason", ["tool_calls", "length"])
+def test_strict_stream_never_emits_nonconforming_arguments(finish_reason):
+    from gateway.tool_contract import validate_tool_events
+
+    async def consume():
+        source = EventSource([
+            event({"role": "assistant"}),
+            event({"tool_calls": [call('{"city":', index=0)]}),
+            event({"tool_calls": [{"index": 0, "function": {"arguments": "42}"}}]}),
+            event(finish_reason=finish_reason),
+        ])
+        stream = validate_tool_events(source, policy(strict_tools()))
+        assert (await anext(stream)).delta == {"role": "assistant"}
+        with pytest.raises(HTTPException) as caught:
+            await anext(stream)
+        assert caught.value.status_code == 502
+        assert source.closed
+
+    asyncio.run(consume())
+
+
+def test_best_effort_stream_does_not_wait_until_completion_before_emitting_tool_calls():
+    from gateway.tool_contract import validate_tool_events
+
+    async def consume():
+        first = event({"tool_calls": [call('{"city":', index=0)]})
+        source = EventSource([first, event(finish_reason="length")])
+        stream = validate_tool_events(source, policy())
+        assert await anext(stream) is first
+        assert not source.closed
+        assert (await anext(stream)).finish_reason == "length"
+        await stream.aclose()
+        assert source.closed
+
+    asyncio.run(consume())
 
 
 def test_duplicate_function_call_ids_are_rejected():

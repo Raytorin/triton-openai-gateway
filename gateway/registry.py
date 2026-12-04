@@ -12,6 +12,7 @@ from typing import Any
 from fastapi import HTTPException
 from .model_config import read_model_config
 from .metrics import TOKENIZER_LOAD_DURATION, TOKENIZER_LOADS
+from .openai_errors import ModelNotFound
 from .settings import MODELS_ACTIVE_DIR, TRUST_REMOTE_CODE, logger
 from .tool_parsers import detect_model_tool_parser
 
@@ -75,10 +76,7 @@ class ModelRegistry:
     def resolve(self, model_name: str) -> Path:
         link_path = MODELS_ACTIVE_DIR / model_name
         if not link_path.exists():
-            raise HTTPException(
-                status_code=404,
-                detail=f"Model '{model_name}' not found in {MODELS_ACTIVE_DIR}",
-            )
+            raise ModelNotFound(model_name)
 
         resolved = link_path.resolve()
         if not resolved.exists():

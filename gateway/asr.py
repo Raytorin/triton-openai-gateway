@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 
 MAX_AUDIO_DURATION_SECONDS = 3600
-_SAMPLE_RATE = 16000
+AUDIO_SAMPLE_RATE = 16000
 _AUDIO_DEMUXERS = "aac,flac,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,mp3,mpeg,mpegts,ogg,wav"
 _asr_pipelines: dict[tuple[str, str], Any] = {}
 _asr_locks = defaultdict(threading.RLock)
@@ -30,6 +30,10 @@ _asr_locks_guard = threading.Lock()
 
 class AudioInputError(ValueError):
     """An invalid or oversized audio upload."""
+
+
+class AudioDurationError(AudioInputError):
+    """The decoded audio exceeds its allowed number of samples."""
 
 
 class AudioOptionError(ValueError):
@@ -84,11 +88,12 @@ def get_asr_pipeline(model: str, device_name: str):
         return asr
 
 
-def _decode_audio(audio_file: BinaryIO) -> np.ndarray:
+def decode_audio(audio_file: BinaryIO, *, max_samples: int | None = None) -> np.ndarray:
     import av
     import numpy as np
 
-    max_samples = MAX_AUDIO_DURATION_SECONDS * _SAMPLE_RATE
+    if max_samples is None:
+        max_samples = MAX_AUDIO_DURATION_SECONDS * AUDIO_SAMPLE_RATE
     written_samples = 0
     samples = BytesIO()
 
@@ -96,7 +101,7 @@ def _decode_audio(audio_file: BinaryIO) -> np.ndarray:
         nonlocal written_samples
         written_samples += frame.samples
         if written_samples > max_samples:
-            raise AudioInputError(f"Decoded audio exceeds {MAX_AUDIO_DURATION_SECONDS} seconds")
+            raise AudioDurationError(f"Decoded audio exceeds {max_samples / AUDIO_SAMPLE_RATE:g} seconds")
         samples.write(frame.to_ndarray().tobytes())
 
     # Accept only standalone media demuxers and provide no nested filesystem or network protocol.
@@ -110,7 +115,7 @@ def _decode_audio(audio_file: BinaryIO) -> np.ndarray:
         ) as container:
             if not container.streams.audio:
                 raise AudioInputError("The file does not contain an audio stream")
-            resampler = av.AudioResampler(format="flt", layout="mono", rate=_SAMPLE_RATE)
+            resampler = av.AudioResampler(format="flt", layout="mono", rate=AUDIO_SAMPLE_RATE)
             for frame in container.decode(audio=0):
                 checkpoint()
                 for resampled in resampler.resample(frame):
@@ -134,8 +139,8 @@ def transcribe(
     temperature: float,
     timestamps: TimestampMode | None,
 ) -> Transcript:
-    audio = _decode_audio(audio_file)
-    duration = audio.size / _SAMPLE_RATE
+    audio = decode_audio(audio_file)
+    duration = audio.size / AUDIO_SAMPLE_RATE
     with asr_model_lock(model.model, model.device):
         return _run_whisper(audio, model, duration, language, prompt, temperature, timestamps)
 

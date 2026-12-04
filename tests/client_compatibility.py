@@ -28,6 +28,8 @@ def serve():
     from gateway.app import app
     from gateway.asr import AudioOptionError, Timestamp
     from gateway.audio_models import AUDIO_TRANSCRIPTIONS_PATH
+    from gateway.context_errors import ContextLengthExceeded
+    from gateway.generation_timeouts import GenerationTimeout
     from gateway.generation_types import GenerationResult, GenerationStream, GenerationEvent
 
     captured = []
@@ -83,6 +85,13 @@ def serve():
     async def generate(request, **kwargs):
         if request.model == "tool-stream-fixture":
             return await streamed_tools(request)
+        if request.model in {"late-timeout-fixture", "late-context-fixture"}:
+            async def failed_after_output():
+                yield GenerationEvent("fixture", 1, request.model, {"content": "Partial text"})
+                if request.model == "late-timeout-fixture":
+                    raise GenerationTimeout("generation_idle_timeout")
+                raise ContextLengthExceeded(100, 101)
+            return GenerationStream(failed_after_output(), headers={})
         if request.model in {"invalid-request-fixture", "media-limit-fixture"}:
             from fastapi import HTTPException
             if request.model == "media-limit-fixture":
@@ -412,7 +421,8 @@ def check_clients(url):
         client.chat.completions.create(model="test", messages=chat_messages, n=2)
     except openai.BadRequestError as exc:
         assert exc.status_code == 400
-        assert isinstance(exc.body, dict) and exc.body.get("detail") == "Unsupported Chat parameter: n", exc.body
+        assert exc.type == "invalid_request_error" and exc.param == "n", exc.body
+        assert exc.body["message"] == "Unsupported Chat parameter: n", exc.body
     else:
         raise AssertionError("Gateway silently accepted multiple Chat choices")
     print("openai: Chat SDK metadata remains accepted and unsupported controls return HTTP 400")
@@ -619,6 +629,22 @@ def check_clients(url):
     assert lite_audio.text == "Sample audio." and lite_audio.words and lite_audio.segments, lite_audio
     assert lite_audio.model_dump()["usage"]["seconds"] == 0.8
     print("openai/litellm: multipart audio, combined timestamps, strict segment fields and prompt errors passed")
+    with openai.OpenAI(base_url=url+"/v1", api_key="fixture", max_retries=0,
+                       _strict_response_validation=True) as strict:
+        response = strict.responses.create(model="test", input="Hello", include=[], store=False)
+        assert response.output_text == "It is sunny"
+        details = response.usage.input_tokens_details
+        assert details.cached_tokens == details.cache_write_tokens == 0
+        assert details.model_extra["cached_tokens_source"] == "unavailable"
+        for model, detail_code, terminal_code in (
+            ("late-timeout-fixture", "generation_timeout", "server_error"),
+            ("late-context-fixture", "context_length_exceeded", "invalid_prompt"),
+        ):
+            with strict.responses.create(model=model, input="Hello", store=False, stream=True) as stream:
+                events = list(stream)
+            assert events[-2].type == "error" and events[-2].code == detail_code
+            assert events[-1].type == "response.failed" and events[-1].response.error.code == terminal_code
+    print("openai: strict Responses SDK parses successful JSON and terminal stream errors")
     captured = httpx.get(url+"/captured").json()
     print(json.dumps({"openai": version("openai"), "litellm": version("litellm"),
         "requests": len(captured), "routes": ["/v1/responses", "/v1/chat/completions", "/v1/audio/transcriptions"],

@@ -338,7 +338,7 @@ def test_started_stream_has_context_code_and_releases_source(route):
         assert response.text.count("data: [DONE]") == 1
     else:
         assert events[-1]["type"] == "response.failed"
-        assert_context(events[-1]["response"]["error"])
+        assert events[-1]["response"]["error"]["code"] == "invalid_prompt"
         assert events[-2]["type"] == "error"
-        assert events[-2]["code"] == "context_length_exceeded"
+        assert_context({**events[-2], "type": "invalid_request_error"})
     assert closed == [True] and stream.closed

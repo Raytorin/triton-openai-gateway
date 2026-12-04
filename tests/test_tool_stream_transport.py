@@ -13,9 +13,11 @@ from fastapi import HTTPException
 
 from gateway import triton_client as tc
 from gateway.generation_metadata import GenerationOutput, decode_generation_metadata
+from gateway.generation_types import backend_events
 from gateway.multimodal import MediaPayloads
 from gateway.reasoning import ReasoningSettings
 from gateway.schemas import ChatCompletionRequest
+from gateway.tool_contract import validate_tool_events, validate_tool_request
 
 
 TOOLS = [{"type": "function", "function": {"name": "lookup", "parameters": {
@@ -59,16 +61,16 @@ def source_for(monkeypatch, fragments, *, reason="stop", error=None):
     return state
 
 
-def stream_for(transport, reasoning_settings=None):
+def stream_for(transport, reasoning_settings=None, tools=TOOLS):
     request = ChatCompletionRequest(model="fixture", stream=True,
-        messages=[{"role": "user", "content": "Answer or call lookup"}], tools=TOOLS)
+        messages=[{"role": "user", "content": "Answer or call lookup"}], tools=tools)
     args = request, Tokenizer(), "prompt", {"max_tokens": 100}
     if transport == "http":
-        return tc.stream_tool_aware_response(*args, TOOLS, reasoning_settings=reasoning_settings)
+        return tc.stream_tool_aware_response(*args, tools, reasoning_settings=reasoning_settings)
     if transport == "native":
         return tc.stream_tool_aware_native_multimodal_response(
-            *args, MediaPayloads([], [], [], [], []), TOOLS, reasoning_settings=reasoning_settings)
-    return tc.stream_tool_aware_multimodal_response(*args, [], TOOLS, reasoning_settings=reasoning_settings)
+            *args, MediaPayloads([], [], [], [], []), tools, reasoning_settings=reasoning_settings)
+    return tc.stream_tool_aware_multimodal_response(*args, [], tools, reasoning_settings=reasoning_settings)
 
 
 @pytest.mark.parametrize("transport", ["http", "grpc", "native"])
@@ -117,6 +119,60 @@ def test_tool_arguments_arrive_before_call_and_generation_finish(monkeypatch, tr
         assert json.loads(arguments) == {"query": "first second"}
         assert payloads[-1]["choices"][0]["finish_reason"] == "tool_calls"
         assert payloads[-1]["usage"]["completion_tokens"] == 17
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("transport", ["http", "grpc", "native"])
+@pytest.mark.parametrize("value", ["fixture-query", 42])
+def test_strict_tools_stream_only_complete_validated_calls(monkeypatch, transport, value):
+    tools = [{"type": "function", "function": {"name": "lookup", "strict": True, "parameters": {
+        "type": "object", "properties": {"query": {"type": "string"}},
+        "required": ["query"], "additionalProperties": False,
+    }}}]
+
+    async def run():
+        state = source_for(monkeypatch, [
+            '<tool_call>{"name":"lookup","arguments":{"query":',
+            json.dumps(value) + '}}</tool_call>',
+        ])
+        wire = stream_for(transport, tools=tools)
+        policy = validate_tool_request(tools)
+        async with aclosing(validate_tool_events(backend_events(wire), policy)) as stream:
+            assert (await anext(stream)).delta == {"role": "assistant"}
+            if isinstance(value, str):
+                calls = (await anext(stream)).delta["tool_calls"]
+                assert state.closed
+                assert len(calls) == 1 and json.loads(calls[0]["function"]["arguments"]) == {"query": value}
+                assert (await anext(stream)).finish_reason == "tool_calls"
+            else:
+                with pytest.raises(HTTPException) as caught:
+                    await anext(stream)
+                assert caught.value.status_code == 502
+                assert state.closed
+
+    asyncio.run(run())
+
+
+def test_strict_qwen_parameter_reference_uses_same_type_in_sse(monkeypatch):
+    tools = [{"type": "function", "function": {"name": "lookup", "strict": True, "parameters": {
+        "type": "object", "properties": {"query": {"$ref": "#/$defs/query"}},
+        "required": ["query"], "additionalProperties": False,
+        "$defs": {"query": {"const": 2}},
+    }}}]
+
+    async def run():
+        state = source_for(monkeypatch, [
+            "<tool_call><function=lookup><parameter=query>", "2</parameter></function></tool_call>",
+        ])
+        wire = stream_for("grpc", tools=tools)
+        policy = validate_tool_request(tools)
+        async with aclosing(validate_tool_events(backend_events(wire), policy)) as stream:
+            assert (await anext(stream)).delta == {"role": "assistant"}
+            calls = (await anext(stream)).delta["tool_calls"]
+            assert state.closed
+            assert json.loads(calls[0]["function"]["arguments"]) == {"query": 2}
+            assert (await anext(stream)).finish_reason == "tool_calls"
+
     asyncio.run(run())
 
 

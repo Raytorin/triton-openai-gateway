@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from .openai_errors import OpenAIHTTPError
 from .schemas import ChatCompletionRequest, ResponseFormat
 
 
@@ -40,7 +41,7 @@ def validate_chat_parameters(request: ChatCompletionRequest) -> None:
         )
     for name, enabled in unsupported.items():
         if enabled:
-            raise HTTPException(400, f"Unsupported Chat parameter: {name}")
+            raise OpenAIHTTPError(400, f"Unsupported Chat parameter: {name}", param=name)
 
 
 def structured_outputs_parameter(

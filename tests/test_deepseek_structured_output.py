@@ -319,7 +319,7 @@ async def test_malformed_schema_container_is_rejected_before_engine(endpoint, ro
     else:
         payload["text"]["format"]["schema"] = "not a schema object"
     response = await post(payload, route)
-    assert response.status_code == (422 if route == "/v1/chat/completions" else 400), response.text
+    assert response.status_code == 400, response.text
     assert not endpoint.records
 
 

@@ -81,6 +81,22 @@ async def test_opt_in_pixels_reach_real_triton_inputs(endpoint, route, stream, t
 
 @pytest.mark.anyio
 @pytest.mark.parametrize('route', ['/v1/chat/completions', '/v1/responses'])
+async def test_explicit_vision_disable_overrides_deepseek_vision_opt_in(endpoint, route):
+    enable(endpoint)
+    (endpoint.path / 'gateway.json').write_text('{"generation":{"supports_vision":false}}')
+    picture = image('blue')
+    if route.endswith('responses'):
+        request = {'model': 'deepseek', 'input': [{'role': 'user', 'content': [
+            {'type': 'input_image', 'image_url': picture['image_url']['url']}]}]}
+    else:
+        request = body(messages=[{'role': 'user', 'content': [picture]}])
+    response = await post(request, route)
+    assert response.status_code == 400, response.text
+    assert endpoint.records == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('route', ['/v1/chat/completions', '/v1/responses'])
 @pytest.mark.parametrize('stream', [False, True])
 async def test_visual_usage_and_reservation_cross_public_api(endpoint, monkeypatch, route, stream):
     from test_generation_metadata_transport import Result, envelope
@@ -264,7 +280,7 @@ async def test_image_limit_still_rejects_retained_overflow(endpoint):
         {'role': 'user', 'content': [image('red')]}]
     response = await post(body(messages=messages))
     assert response.status_code == 400
-    assert 'maximum is 1' in response.json()['detail']
+    assert 'maximum is 1' in response.json()['error']['message']
     assert not endpoint.records
 
 
@@ -283,7 +299,7 @@ async def test_active_image_overflow_rejected_before_summary_engine(endpoint):
         {'role': 'assistant', 'content': 'previous answer'},
         {'role': 'user', 'content': [image('red'), image('blue')]}], max_tokens=200))
     assert response.status_code == 400, response.text
-    assert 'maximum is 1' in response.json()['detail']
+    assert 'maximum is 1' in response.json()['error']['message']
     assert not endpoint.records
 
 

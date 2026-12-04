@@ -656,7 +656,7 @@ async def test_deepseek_backend_selects_profile_without_checkpoint_metadata(endp
 
 
 @pytest.mark.anyio
-async def test_text_only_deepseek_skips_dsml_even_after_a_failed_tool_probe(endpoint):
+async def test_text_only_deepseek_skips_dsml_even_after_a_failed_tool_probe(endpoint, caplog):
     source = endpoint.tokenizer.chat_template.replace(
         'fn.arguments if fn.arguments is mapping', '{} if fn.arguments is mapping')
     endpoint.tokenizer.set_template(source)
@@ -666,7 +666,8 @@ async def test_text_only_deepseek_skips_dsml_even_after_a_failed_tool_probe(endp
     assert 'Reasoning Effort: 100 ' in endpoint.records[-1][0]
     response = await post(body(tools=TOOLS))
     assert response.status_code == 500, response.text
-    assert 'DSML' in response.json()['detail']
+    assert response.json()['error']['code'] == 'server_error'
+    assert any('DSML' in getattr(record, 'detail', '') for record in caplog.records)
     response = await post(body(tools=TOOLS, tool_choice='none'))
     assert response.status_code == 200, response.text
     response = await post(body(messages=[
@@ -686,7 +687,7 @@ async def test_text_only_deepseek_skips_dsml_even_after_a_failed_tool_probe(endp
         {'id': 'call_1', 'type': 'function', 'function': {'name': 'typed', 'arguments': '{}'}}]},
     {'role': 'tool', 'tool_call_id': 'call_1', 'content': 'sunny'},
 ])
-async def test_deepseek_checks_dsml_on_tool_history_without_tool_definitions(endpoint, history_message):
+async def test_deepseek_checks_dsml_on_tool_history_without_tool_definitions(endpoint, history_message, caplog):
     source = endpoint.tokenizer.chat_template.replace(
         'fn.arguments if fn.arguments is mapping', '{} if fn.arguments is mapping')
     endpoint.tokenizer.set_template(source)
@@ -694,7 +695,8 @@ async def test_deepseek_checks_dsml_on_tool_history_without_tool_definitions(end
     assert (await post(body())).status_code == 200
     response = await post(body(messages=[{'role': 'user', 'content': 'hello'}, history_message]))
     assert response.status_code == 500, response.text
-    assert 'DSML' in response.json()['detail']
+    assert response.json()['error']['code'] == 'server_error'
+    assert any('DSML' in getattr(record, 'detail', '') for record in caplog.records)
     assert endpoint.closed == 1
 
 
@@ -706,11 +708,12 @@ async def test_deepseek_checks_dsml_on_tool_history_without_tool_definitions(end
     ('fn.arguments if fn.arguments is mapping', '{} if fn.arguments is mapping', 'DSML'),
     ('for k, v in args.items()', 'for k, v in (args.items() | list) * 2', 'DSML'),
 ])
-async def test_deepseek_rejects_incompatible_template_before_inference(endpoint, old, new, detail):
+async def test_deepseek_rejects_incompatible_template_before_inference(endpoint, old, new, detail, caplog):
     endpoint.tokenizer.set_template(endpoint.tokenizer.chat_template.replace(old, new))
     response = await post(body(tools=TOOLS))
     assert response.status_code == 500, response.text
-    assert detail in response.json()['detail']
+    assert response.json()['error']['code'] == 'server_error'
+    assert any(detail in getattr(record, 'detail', '') for record in caplog.records)
     assert not endpoint.records
 
 

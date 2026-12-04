@@ -233,6 +233,8 @@ _KNOWN_PATHS = {
 
 
 def metric_path(path: str) -> str:
+    if path.startswith("/v1/models/"):
+        return "/v1/models/{model_id}"
     return path if path in _KNOWN_PATHS else "other"
 
 

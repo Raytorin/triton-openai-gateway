@@ -241,12 +241,18 @@ embeddings и rerank находятся в [примерах API](examples/REQUE
 | `GET /metrics` | Prometheus-метрики gateway |
 | `GET /docs` | Интерактивная OpenAPI-документация |
 | `GET /v1/models` | Доступные модели Triton и настроенные модели транскрипции |
+| `GET /v1/models/{id}` | Метаданные модели из того же каталога |
 | `POST /v1/responses`, `POST /responses` | Responses без хранения, JSON/SSE и история на стороне клиента |
 | `POST /v1/chat/completions` | Чат, tools и мультимодальные запросы |
 | `POST /v1/audio/transcriptions` | Распознавание речи из загруженного файла |
 | `POST /v1/embeddings` | Текстовые embeddings |
 | `POST /v1/hybrid_embeddings` | Dense и лексические sparse embeddings BGE-M3 |
 | `POST /rerank`, `/v1/rerank`, `/v2/rerank` | Reranking документов |
+
+OpenAI-совместимые маршруты возвращают ошибки в полях `error.message`,
+`error.type`, `error.param` и `error.code`. Некорректное тело запроса
+возвращает HTTP 400. Неизвестная модель возвращает HTTP 404 с кодом
+`model_not_found`.
 
 Raw Triton HTTP, gRPC и metrics остаются доступными на портах `8000`, `8001` и
 `8002`.

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import json
 import re
@@ -12,6 +13,9 @@ from typing import Any
 
 import rapidjson
 from fastapi import HTTPException
+from referencing import Registry
+from referencing.exceptions import Unresolvable
+from referencing.jsonschema import DRAFT202012
 
 from .sanitizer import sanitize_generated_text
 
@@ -460,6 +464,48 @@ def unwrap_qwen_parameter(value: str) -> str:
     return value
 
 
+@dataclass(frozen=True)
+class _StrictParameterSchema:
+    schema: Any
+    resolver: Any
+
+    def can_accept_text(self, value: str) -> bool:
+        """Retain literal Qwen text whenever the schema could accept it as a string."""
+        checked: dict[int, bool] = {}
+
+        def can_be_text(schema):
+            if not isinstance(schema, dict):
+                return True
+            identity = id(schema)
+            if identity in checked:
+                return checked[identity]
+            # Request validation rejects reference cycles without a nested
+            # value. Treat any unresolved shapes here as possible strings.
+            checked[identity] = True
+            kind = schema.get("type")
+            allowed = (
+                (kind is None or kind == "string" or isinstance(kind, list) and "string" in kind)
+                and ("const" not in schema or schema["const"] == value)
+                and ("enum" not in schema or value in schema["enum"])
+                and len(value) >= schema.get("minLength", 0)
+                and ("maxLength" not in schema or len(value) <= schema["maxLength"])
+            )
+            if allowed and "anyOf" in schema:
+                allowed = any(can_be_text(branch) for branch in schema["anyOf"])
+            if allowed and (reference := schema.get("$ref")):
+                if reference == "#" or isinstance(reference, str) and reference.startswith("#/"):
+                    try:
+                        target = self.resolver.lookup(reference).contents
+                    except Unresolvable:
+                        pass
+                    else:
+                        allowed = can_be_text(target)
+            checked[identity] = allowed
+            return allowed
+
+        return can_be_text(self.schema)
+
+
 def _tool_parameter_schemas(
     tools: list[dict[str, Any]] | None,
 ) -> dict[str, dict[str, Any]]:
@@ -476,6 +522,9 @@ def _tool_parameter_schemas(
             continue
         properties = parameters.get("properties", parameters)
         if isinstance(properties, dict):
+            if function.get("strict") is True:
+                resolver = Registry().resolver_with_root(DRAFT202012.create_resource(parameters))
+                properties = {key: _StrictParameterSchema(schema, resolver) for key, schema in properties.items()}
             schemas[name] = properties
     return schemas
 
@@ -574,15 +623,24 @@ def _parameter_types(schema: Any) -> frozenset[str]:
 
 
 def _convert_parameter_value(value: str, schema: Any) -> Any:
-    allowed = _parameter_types(schema)
     # Textual function syntax carries no type discriminator. If strings are
     # allowed, preserving their exact representation is the lossless choice.
-    if "string" in allowed:
+    allowed = None
+    if isinstance(schema, _StrictParameterSchema):
+        can_accept_text = schema.can_accept_text(value)
+    else:
+        allowed = _parameter_types(schema)
+        can_accept_text = "string" in allowed
+    if can_accept_text:
         return value
     try:
         decoded = load_exact_json(value)
     except (ValueError, TypeError):
         return value
+    if allowed is None:
+        # The complete arguments are also checked against the strict schema.
+        # Never strip JSON quotes from a generated literal string parameter.
+        return value if isinstance(decoded, str) else decoded
     actual = ("null" if decoded is None else "boolean" if type(decoded) is bool else
               "integer" if type(decoded) is int else "number" if isinstance(decoded, Decimal) else
               "object" if isinstance(decoded, dict) else "array" if isinstance(decoded, list) else "string")

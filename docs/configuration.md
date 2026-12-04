@@ -202,7 +202,8 @@ example is [`examples/gateway.vllm-multimodal.json`](../examples/gateway.vllm-mu
     "pdf_chunk_pages": 2,
     "video_fps": 1.0,
     "video_max_frames": 32,
-    "audio_asr_model": ""
+    "audio_asr_model": "",
+    "audio_max_seconds": 600
   }
 }
 ```
@@ -216,7 +217,7 @@ Important groups:
 | `pdf_*` | PDF extraction mode, rendering, chunking, and reduce limits |
 | `pdf_rag` | Optional embedding model and retrieval parameters |
 | `video_*` | Sampling FPS, frame count, pixel budget, and chunk size |
-| `audio_*` | Local ASR model, device, and chunk overlap |
+| `audio_*` | Local ASR model, device, chunk overlap, and decoded audio duration limit |
 | `max_remote_media_bytes` | Download limit for remote content |
 | `context_compression` | Context overflow, rolling-summary, and fallback policy |
 | `rerank` | Execution limits, post-score strategies, and optional SQLite source |
@@ -226,6 +227,19 @@ Important groups:
 The `pdf_rag.embedding_model` value must name an embedding model already loaded
 in the same Triton server. Retrieval is used only when enough text can be
 extracted from the PDF.
+
+Setting `generation.supports_vision` to `false` rejects images sent to
+Chat Completions and Responses with HTTP 400.
+
+For native MP4 video in Chat, Gateway can reserve context based on the sampled
+frames when it can verify the video processor settings. It uses the configured
+frame and pixel limits as a fallback.
+
+For Chat requests that use local ASR, `vllm_multimodal.audio_max_seconds` limits
+the total decoded duration across all audio attachments. The default is 600 seconds.
+`VLLM_MEDIA_AUDIO_MAX_SECONDS` overrides the model setting. Both are capped by
+`VLLM_MULTIMODAL_MAX_AUDIO_SECONDS`. Requests above the limit receive HTTP 413
+before inference.
 
 ### Hybrid And Sparse Embeddings
 

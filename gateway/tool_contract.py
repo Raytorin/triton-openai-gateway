@@ -1,27 +1,77 @@
 # SPDX-FileCopyrightText: 2026 Raytorin
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared function-tool policy, independent of model output syntax.
-
-Parsers decode model formats; this module checks the resulting calls against
-the caller's policy. It does not claim to provide constrained generation or
-strict JSON Schema enforcement merely by checking a generated result.
-"""
+"""Validate function-tool requests and model outputs at the shared API boundary."""
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
+from decimal import Decimal
+import json
 import re
 from typing import Any
 
 import anyio
 from fastapi import HTTPException
+from jsonschema import Draft202012Validator, validators
+from jsonschema.exceptions import SchemaError
+from jsonschema.protocols import Validator
+from referencing import Registry
+from referencing.exceptions import Unresolvable
+from referencing.jsonschema import DRAFT202012
 
+from .cpu_work import checkpoint, run_cpu
 from .generation_types import GenerationEvent
+from .openai_errors import OpenAIHTTPError
 from .tool_parsers import UnsupportedJsonNumber, load_exact_json
 
 
 FUNCTION_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+_STRICT_SCHEMA_KEYS = frozenset({
+    "$defs", "$ref", "type", "properties", "required", "additionalProperties",
+    "items", "anyOf", "enum", "const", "minimum", "maximum", "exclusiveMinimum",
+    "exclusiveMaximum", "minLength", "maxLength", "minItems", "maxItems",
+    "title", "description", "default", "examples",
+})
+_MAX_STRICT_SCHEMA_DEPTH = 32
+_MAX_STRICT_SCHEMA_NODES = 5000
+_MAX_STRICT_VALIDATION_STEPS = 50000
+_validation_budget = ContextVar("strict_tool_validation_budget", default=0)
+
+
+class _StrictValidationLimit(Exception):
+    pass
+
+
+def _exact_integer(checker, value):
+    if isinstance(value, Decimal):
+        return value == value.to_integral_value()
+    return Draft202012Validator.TYPE_CHECKER.is_type(value, "integer")
+
+
+def _limit_keyword(validate):
+    def limited(*args):
+        remaining = _validation_budget.get()
+        if remaining <= 0:
+            raise _StrictValidationLimit
+        _validation_budget.set(remaining - 1)
+        if remaining % 128 == 0:
+            checkpoint()
+        yield from validate(*args)
+
+    return limited
+
+
+_StrictValidator = validators.extend(
+    Draft202012Validator,
+    validators={
+        keyword: _limit_keyword(validate)
+        for keyword, validate in Draft202012Validator.VALIDATORS.items()
+        if keyword in _STRICT_SCHEMA_KEYS
+    },
+    type_checker=Draft202012Validator.TYPE_CHECKER.redefine("integer", _exact_integer),
+)
 
 
 @dataclass(frozen=True)
@@ -29,6 +79,7 @@ class ToolPolicy:
     allowed_names: frozenset[str]
     require_call: bool = False
     allow_parallel: bool = True
+    strict_schemas: dict[str, Validator] = field(default_factory=dict)
 
 
 def _invalid_request(message: str) -> None:
@@ -38,7 +89,115 @@ def _invalid_request(message: str) -> None:
 def _invalid_output() -> None:
     # Neither arbitrary function names nor generated arguments belong in a
     # public diagnostic. The API boundary can safely expose this fixed text.
-    raise HTTPException(status_code=502, detail="Model output violated the requested function-tool contract")
+    raise OpenAIHTTPError(502, "Model output violated the requested function-tool contract",
+                          kind="server_error", code="invalid_tool_output")
+
+
+def _invalid_schema(message: str) -> None:
+    raise OpenAIHTTPError(400, message, param="tools", code="invalid_tool_schema")
+
+
+def _strict_schema_nodes(schema: dict) -> dict[int, dict]:
+    """Restrict validation to a closed, locally resolvable JSON Schema subset."""
+    pending = [(schema, 0)]
+    nodes = {}
+    while pending:
+        checkpoint()
+        node, depth = pending.pop()
+        if depth > _MAX_STRICT_SCHEMA_DEPTH or len(nodes) == _MAX_STRICT_SCHEMA_NODES:
+            _invalid_schema("Strict function schema exceeds the supported complexity")
+        if not isinstance(node, dict) or set(node) - _STRICT_SCHEMA_KEYS:
+            _invalid_schema("Strict function schema contains an unsupported keyword or schema")
+        nodes[id(node)] = node
+        types = node.get("type")
+        properties = node.get("properties", {})
+        definitions = node.get("$defs", {})
+        alternatives = node.get("anyOf", [])
+        required = node.get("required", [])
+        if (not isinstance(properties, dict) or not isinstance(definitions, dict)
+                or not isinstance(alternatives, list) or not isinstance(required, list)):
+            _invalid_schema("Invalid strict function JSON Schema")
+        has_items = "items" in node
+        children = len(properties) + len(definitions) + len(alternatives) + has_items
+        if len(nodes) + len(pending) + children > _MAX_STRICT_SCHEMA_NODES:
+            _invalid_schema("Strict function schema exceeds the supported complexity")
+        if (types == "object" or isinstance(types, list) and "object" in types
+                or "properties" in node or "required" in node or "additionalProperties" in node):
+            if (node.get("additionalProperties") is not False or len(required) != len(properties)
+                    or set(required) != set(properties)):
+                _invalid_schema("Strict function schema objects must require all properties and forbid extra ones")
+        if not node.keys() & {"type", "$ref", "anyOf", "enum", "const"}:
+            _invalid_schema("Strict function schema must describe an argument type or value")
+        for group in (properties.values(), definitions.values(), alternatives):
+            pending.extend((child, depth + 1) for child in group)
+        if has_items:
+            pending.append((node["items"], depth + 1))
+    return nodes
+
+
+def _validate_strict_references(schema: dict, nodes: dict[int, dict], registry: Registry) -> None:
+    resolver = registry.resolver_with_root(DRAFT202012.create_resource(schema))
+    same_instance_edges = {}
+    for identity, node in nodes.items():
+        targets = [id(alternative) for alternative in node.get("anyOf", ())]
+        if ref := node.get("$ref"):
+            if ref != "#" and not ref.startswith("#/"):
+                _invalid_schema("Strict function schema references must use local JSON pointers")
+            try:
+                target = resolver.lookup(ref).contents
+            except Unresolvable:
+                _invalid_schema("Strict function schema reference does not resolve")
+            if id(target) not in nodes:
+                _invalid_schema("Strict function schema reference must point to a schema")
+            targets.append(id(target))
+        elif "$ref" in node:
+            _invalid_schema("Strict function schema references must use local JSON pointers")
+        same_instance_edges[identity] = targets
+
+    # Recursion through properties/items consumes part of the argument value.
+    # A cycle through only references and unions never makes such progress.
+    visited = set()
+    active = set()
+
+    def check(identity):
+        if identity in active:
+            _invalid_schema("Strict function schema contains a reference cycle without a nested value")
+        if identity not in visited:
+            active.add(identity)
+            for target in same_instance_edges[identity]:
+                check(target)
+            active.remove(identity)
+            visited.add(identity)
+
+    for identity in nodes:
+        check(identity)
+
+
+def _compile_strict_schema(parameters: Any) -> Validator:
+    if parameters is None:
+        parameters = {"type": "object", "additionalProperties": False}
+    if not isinstance(parameters, dict) or parameters.get("type") != "object" or "anyOf" in parameters:
+        _invalid_schema("Strict function parameters must define a root JSON Schema object")
+    try:
+        # Normalize schema numbers to the same exact representation as output.
+        schema = load_exact_json(json.dumps(parameters, allow_nan=False))
+        nodes = _strict_schema_nodes(schema)
+        Draft202012Validator.check_schema(parameters)
+        registry = Registry()  # An empty registry never retrieves remote resources.
+        _validate_strict_references(schema, nodes, registry)
+        return _StrictValidator(schema, registry=registry)
+    except (SchemaError, RecursionError, TypeError, UnsupportedJsonNumber, ValueError):
+        _invalid_schema("Invalid strict function JSON Schema")
+
+
+def _is_valid_strict_argument(validator: Validator, decoded: dict) -> bool:
+    previous_budget = _validation_budget.set(_MAX_STRICT_VALIDATION_STEPS)
+    try:
+        return validator.is_valid(decoded)
+    except _StrictValidationLimit:
+        return False
+    finally:
+        _validation_budget.reset(previous_budget)
 
 
 def validate_tool_request(
@@ -52,6 +211,7 @@ def validate_tool_request(
     if tools is not None and not isinstance(tools, list):
         _invalid_request("tools must be a list of function definitions")
     names: set[str] = set()
+    strict_schemas = {}
     for tool in tools or []:
         if (not isinstance(tool, dict) or tool.get("type") != "function"
                 or set(tool) - {"type", "function"}):
@@ -73,9 +233,9 @@ def validate_tool_request(
         strict = function.get("strict")
         if strict is not None and type(strict) is not bool:
             _invalid_request("Function strict must be a boolean")
-        if strict is True:
-            _invalid_request("Strict function argument generation is not supported; use strict=false or text/response_format for constrained JSON output")
         parameters = function.get("parameters")
+        if strict is True:
+            strict_schemas[name] = _compile_strict_schema(parameters)
         if parameters is not None:
             if not isinstance(parameters, dict) or parameters.get("type", "object") != "object":
                 _invalid_request("Function parameters must be a JSON Schema object")
@@ -108,7 +268,7 @@ def validate_tool_request(
         require_call = True
     else:
         _invalid_request("Unsupported tool_choice")
-    return ToolPolicy(allowed_names, require_call, parallel_tool_calls is not False)
+    return ToolPolicy(allowed_names, require_call, parallel_tool_calls is not False, strict_schemas)
 
 
 def validate_tool_output(
@@ -119,9 +279,8 @@ def validate_tool_output(
 ) -> None:
     """Reject a successful model result that violates the requested policy.
 
-    Length exhaustion is incomplete output, not proof that a required function
-    was refused. Its partial argument strings must remain available to clients.
-    Names and parallel limits apply to every call, including incomplete ones.
+    Length exhaustion can still return partial best-effort arguments. A strict
+    call must have a complete, schema-valid argument object in every result.
     """
     if not isinstance(tool_calls, list):
         _invalid_output()
@@ -147,10 +306,13 @@ def validate_tool_output(
         arguments = function.get("arguments")
         if not isinstance(arguments, str):
             _invalid_output()
-        if not incomplete:
+        validator = policy.strict_schemas.get(name)
+        if not incomplete or validator is not None:
             try:
                 decoded = load_exact_json(arguments)
-            except (ValueError, UnsupportedJsonNumber):
+                if validator is not None and not _is_valid_strict_argument(validator, decoded):
+                    _invalid_output()
+            except (ValueError, UnsupportedJsonNumber, RecursionError):
                 _invalid_output()
             if not isinstance(decoded, dict):
                 _invalid_output()
@@ -232,12 +394,7 @@ class _ValidatedToolEvents:
 def validate_tool_events(
     events: AsyncIterator[GenerationEvent], policy: ToolPolicy,
 ) -> AsyncIterator[GenerationEvent]:
-    """Check a call's identity before emission and its arguments at completion.
-
-    The existing tagged parsers commit to a complete name and ID in their
-    first delta. Keep those deltas flowing while retaining only argument
-    fragments needed to distinguish valid completion from partial output.
-    """
+    """Withhold calls in strict requests until the complete arguments validate."""
     return _ValidatedToolEvents(events, policy)
 
 
@@ -245,6 +402,7 @@ async def _validated_tool_events(events, policy, close_source):
     calls: dict[int, _StreamCall] = {}
     call_ids: set[str] = set()
     terminal = None
+    buffer_calls = not policy.allowed_names.isdisjoint(policy.strict_schemas)
     try:
         async for event in events:
             if terminal is not None or not isinstance(event.delta, dict):
@@ -252,14 +410,25 @@ async def _validated_tool_events(events, policy, close_source):
             deltas = event.delta.get("tool_calls")
             if deltas is not None:
                 _observe_tool_deltas(calls, call_ids, deltas, policy)
+                if buffer_calls:
+                    event = replace(event, delta={key: value for key, value in event.delta.items() if key != "tool_calls"})
             if event.finish_reason is not None:
                 terminal = event
-            else:
+            elif not buffer_calls or deltas is None or event.delta:
                 yield event
         if terminal is None:
             _invalid_output()
-        validate_tool_output([call.completed() for call in calls.values()], policy,
-                             finish_reason=terminal.finish_reason)
+        completed = [call.completed() for call in calls.values()]
+        if buffer_calls and completed:
+            await run_cpu(validate_tool_output, completed, policy, finish_reason=terminal.finish_reason)
+        else:
+            validate_tool_output(completed, policy, finish_reason=terminal.finish_reason)
+        if buffer_calls and calls:
+            indices = range(len(calls))
+            if not all(index in calls for index in indices):
+                _invalid_output()
+            complete_deltas = [{"index": index, **calls[index].completed()} for index in indices]
+            yield replace(terminal, delta={"tool_calls": complete_deltas}, finish_reason=None, usage=None)
         yield terminal
     finally:
         await close_source()

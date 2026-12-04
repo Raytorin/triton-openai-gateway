@@ -72,6 +72,7 @@
     "remote_media_timeout": 60,
     "audio_asr_model": "",
     "audio_asr_device": "-1",
+    "audio_max_seconds": 600,
     "audio_chunk_length_seconds": 30,
     "audio_stride_length_seconds": 5
   }

@@ -298,7 +298,7 @@ def test_cancelled_audio_decode_stops_between_frames_before_loading_the_model(mo
         asr.transcribe(wav(), model, language=None, prompt=None, temperature=0.0, timestamps=None)
 
 
-def test_chat_waits_for_transcriptions_using_same_model_pipeline(monkeypatch, model, tmp_path):
+def test_chat_waits_for_transcriptions_using_same_model_pipeline(monkeypatch, model):
     upload_running = Event()
     upload_can_finish = Event()
     chat_started = Event()
@@ -309,7 +309,7 @@ def test_chat_waits_for_transcriptions_using_same_model_pipeline(monkeypatch, mo
         generation_config = SimpleNamespace(is_multilingual=False)
 
         def __call__(self, audio, **kwargs):
-            if not isinstance(audio, str):
+            if not isinstance(audio, dict):
                 upload_running.set()
                 assert upload_can_finish.wait(5)
                 return {"text": "An audio upload"}
@@ -327,7 +327,7 @@ def test_chat_waits_for_transcriptions_using_same_model_pipeline(monkeypatch, mo
 
     def chat():
         chat_started.set()
-        return media_preprocessing._transcribe_audio(tmp_path / "attachment.wav", settings)
+        return media_preprocessing._transcribe_audio(asr.decode_audio(wav()), settings)
 
     with ThreadPoolExecutor(max_workers=2) as threads:
         direct = threads.submit(asr.transcribe, wav(), model, language=None, prompt=None, temperature=0, timestamps=None)

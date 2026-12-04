@@ -240,12 +240,17 @@ embeddings, and reranking are in
 | `GET /metrics` | Gateway Prometheus metrics |
 | `GET /docs` | Interactive OpenAPI documentation |
 | `GET /v1/models` | Available Triton models and configured transcription models |
+| `GET /v1/models/{id}` | Metadata for a model from the same catalog |
 | `POST /v1/responses`, `POST /responses` | Stateless Responses with JSON/SSE and client-managed history |
 | `POST /v1/chat/completions` | Chat, tools, and multimodal requests |
 | `POST /v1/audio/transcriptions` | Transcription of uploaded audio using a configured ASR model |
 | `POST /v1/embeddings` | Text embeddings |
 | `POST /v1/hybrid_embeddings` | BGE-M3 dense and lexical sparse embeddings |
 | `POST /rerank`, `/v1/rerank`, `/v2/rerank` | Document reranking |
+
+The OpenAI-compatible routes return errors as `error.message`, `error.type`,
+`error.param`, and `error.code`. Invalid request bodies return HTTP 400.
+An unknown model returns HTTP 404 with `code: "model_not_found"`.
 
 Raw Triton HTTP, gRPC, and metrics remain available on ports `8000`, `8001`,
 and `8002`.

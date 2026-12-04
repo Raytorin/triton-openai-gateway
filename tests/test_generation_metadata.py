@@ -27,6 +27,37 @@ def test_empty_eos_retains_engine_count_and_stop():
         "prompt_tokens": 42, "completion_tokens": 1, "total_tokens": 43}
 
 
+@pytest.mark.parametrize("count", [None, 0, 7])
+def test_engine_cache_count_is_optional_and_does_not_add_to_usage(count):
+    wire = envelope()
+    if count is not None:
+        wire["cached_tokens"] = count
+    usage = {"prompt_tokens": 40, "completion_tokens": 0,
+             "prompt_tokens_details": {"audio_tokens": 2}}
+    result = apply_engine_usage(usage, decode_generation_metadata(wire))
+    assert result["prompt_tokens_details"] == (
+        {"audio_tokens": 2} if count is None else {"audio_tokens": 2, "cached_tokens": count}
+    )
+    assert result["total_tokens"] == 43
+    assert usage["prompt_tokens_details"] == {"audio_tokens": 2}
+
+
+def test_missing_terminal_cache_count_retains_the_last_known_value():
+    state = GenerationMetadataState()
+    state.update_json({**envelope(finish_reason=None), "finished": False, "cached_tokens": 7})
+    state.update_json(envelope())
+    result = apply_engine_usage({"prompt_tokens": 40, "completion_tokens": 0}, state.metadata)
+    assert result["prompt_tokens_details"] == {"cached_tokens": 7}
+
+
+def test_prefix_cache_count_cannot_exceed_an_earlier_prompt_count():
+    state = GenerationMetadataState()
+    state.update_json({**envelope(finish_reason=None), "finished": False})
+    with pytest.raises(HTTPException) as error:
+        state.update_json({**envelope(), "prompt_tokens": None, "cached_tokens": 43})
+    assert error.value.status_code == 502
+
+
 @pytest.mark.parametrize("reason,expected", [("stop", "tool_calls"), ("length", "length")])
 def test_engine_reason_controls_tool_completion(reason, expected):
     metadata = decode_generation_metadata(envelope(finish_reason=reason))
@@ -67,6 +98,7 @@ def test_unfinished_metadata_requires_terminal_event_or_explicit_local_stop():
 @pytest.mark.parametrize("change", [
     {"version": 2}, {"version": True}, {"finished": "false"},
     {"prompt_tokens": -1}, {"prompt_tokens": True}, {"outputs": []},
+    {"cached_tokens": -1}, {"cached_tokens": True}, {"cached_tokens": 43},
     {"outputs": [{"index": 0, "completion_tokens": -1}]},
     {"outputs": [{"index": 0, "completion_tokens": 1, "stop_reason": True}]},
 ])
