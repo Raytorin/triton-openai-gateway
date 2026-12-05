@@ -69,6 +69,7 @@ from .reasoning import (
     reasoning_message_fields,
     split_reasoning_output,
 )
+from .responses_media import validate_vision
 from .sanitizer import sanitize_generated_text, strip_prompt_echo
 from .schemas import ChatCompletionRequest
 from .settings import LOG_PROMPT_PREVIEW, logger
@@ -76,6 +77,7 @@ from .tool_contract import validate_tool_events, validate_tool_output, validate_
 from .tool_parsers import extract_tool_calls
 from .triton_client import call_triton, call_triton_multimodal, call_triton_native_multimodal, call_triton_python_chat, stream_python_chat_to_openai, stream_tool_aware_multimodal_response, stream_tool_aware_native_multimodal_response, stream_tool_aware_response, stream_triton_multimodal_to_openai, stream_triton_native_multimodal_to_openai, stream_triton_to_openai
 from .triton_client import split_tool_reasoning
+from .video_context import VideoContextPlan, apply_video_context_plans, video_context_plans
 from .vllm_media import (
     PdfEmbeddingContext,
     VllmMediaProcessingError,
@@ -96,7 +98,11 @@ admission = AdmissionController()
 async def generate(request: ChatCompletionRequest, *, context_mode: str | None = None) -> GenerationResult | GenerationStream:
     """Execute one generation with a single admission lease for either API."""
     set_request_model(request.model)
-    tool_policy = validate_tool_request(request.tools, request.tool_choice, request.parallel_tool_calls)
+    tool_controls = (request.tools, request.tool_choice, request.parallel_tool_calls)
+    tool_policy = (
+        await run_cpu(validate_tool_request, *tool_controls) if request.tools
+        else validate_tool_request(*tool_controls)
+    )
     if tool_policy.require_call and request.response_format is not None and request.response_format.type != "text":
         raise HTTPException(400, "Required function calls cannot be combined with structured output")
     model_path = registry.resolve(request.model)
@@ -130,10 +136,11 @@ async def generate(request: ChatCompletionRequest, *, context_mode: str | None =
             result.lease = lease
             return result
         completion = GenerationResult.from_chat(result)
-        validate_tool_output(
-            completion.message.get("tool_calls") or [], tool_policy,
-            finish_reason=completion.finish_reason,
-        )
+        calls = completion.message.get("tool_calls") or []
+        if calls and tool_policy.strict_schemas:
+            await run_cpu(validate_tool_output, calls, tool_policy, finish_reason=completion.finish_reason)
+        else:
+            validate_tool_output(calls, tool_policy, finish_reason=completion.finish_reason)
     except BaseException as exc:
         if telemetry := get_generation_telemetry():
             telemetry.fail(exc)
@@ -143,20 +150,27 @@ async def generate(request: ChatCompletionRequest, *, context_mode: str | None =
     return completion
 
 
-def _estimate_media_context_tokens(media, media_settings) -> int:
+def _estimate_media_context_tokens(media, media_settings,
+                                   video_plans: dict[str, VideoContextPlan] | None = None) -> int:
     image_tokens = len(media.images) * max(
         (int(media_settings.image_max_pixels) + 783) // 784,
         1,
     )
-    video_tokens = len(media.videos) * int(media_settings.video_max_frames) * max(
+    default_video_tokens = int(media_settings.video_max_frames) * max(
         (int(media_settings.video_max_pixels) + 783) // 784,
         1,
     )
+    video_tokens = 0
+    for video in media.videos:
+        plan = video_plans.get(video.data) if video_plans else None
+        video_tokens += (plan.reserved_tokens if plan and plan.reserved_tokens is not None
+                         else default_video_tokens)
     audio_tokens = len(media.audios) * 512
     return image_tokens + video_tokens + audio_tokens
 
 
-def _additional_media_tokens(tokenizer, conversation, tools, settings, thinking, prompt_tokens=None, prompt=None):
+def _additional_media_tokens(tokenizer, conversation, tools, settings, thinking, prompt_tokens=None,
+                             prompt=None, *, video_plans=None):
     """Reserve only media tokens not already represented in the rendered prompt.
 
     Image/video/audio expansion is a conservative estimate, not backend usage.
@@ -168,7 +182,7 @@ def _additional_media_tokens(tokenizer, conversation, tools, settings, thinking,
         if prompt is None:
             prompt = render_chat_prompt(tokenizer, conversation, tools, enable_thinking=thinking)
         return additional_image_tokens(vision_policy, tokenizer, prompt, media)
-    estimate = _estimate_media_context_tokens(media, settings)
+    estimate = _estimate_media_context_tokens(media, settings, video_plans)
     if not estimate:
         return 0
     text_only = []
@@ -185,15 +199,16 @@ def _additional_media_tokens(tokenizer, conversation, tools, settings, thinking,
     return max(0, estimate - embedded)
 
 
-def _measure_prompt(tokenizer, conversation, tools, media_settings, thinking):
+def _measure_prompt(tokenizer, conversation, tools, media_settings, thinking, *, video_plans=None):
     prompt, tokens = render_and_count_prompt(tokenizer, conversation, tools, enable_thinking=thinking)
-    media_tokens = _additional_media_tokens(tokenizer, conversation, tools, media_settings, thinking, tokens, prompt)
+    media_tokens = _additional_media_tokens(tokenizer, conversation, tools, media_settings,
+                                            thinking, tokens, prompt, video_plans=video_plans)
     return prompt, tokens, media_tokens
 
 
 def _prepare_responses_context(tokenizer, conversation, tools, window, reserve,
                                settings, media_settings, thinking, initial=None, *,
-                               minimum_output_tokens: int | None = None):
+                               minimum_output_tokens: int | None = None, video_plans=None):
     """Drop complete oldest turns, remeasuring the media reserve each time."""
     fitted = list(conversation)
     shorter = None
@@ -203,7 +218,8 @@ def _prepare_responses_context(tokenizer, conversation, tools, window, reserve,
             prompt, tokens, media_tokens = initial
             initial = None
         else:
-            prompt, tokens, media_tokens = _measure_prompt(tokenizer, fitted, tools, media_settings, thinking)
+            prompt, tokens, media_tokens = _measure_prompt(tokenizer, fitted, tools, media_settings, thinking,
+                                                          video_plans=video_plans)
         available = window - tokens - media_tokens - settings.safety_margin_tokens
         if (available >= reserve or (minimum_output_tokens is not None
                 and available >= minimum_output_tokens and shorter is None)):
@@ -459,13 +475,14 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
     if context_mode is not None and (request_media.audios or request_media.videos or request_media.pdfs):
         raise HTTPException(400, "Responses supports text and images only; use Chat for audio, video and PDF")
     if context_mode is not None and request_media.images and backend != 'vllm_deepseek':
-        from .responses_media import prepare_images, validate_vision
+        from .responses_media import prepare_images
         validate_vision(model_path, registry.resolve_tokenizer_path(model_path))
         conversation = await prepare_images(conversation, media_settings)
         request_media = extract_media_payloads(conversation)
     if context_mode is None and request_media.has_any and media_settings.reset_history_on_new_media:
         conversation, removed_history_messages = isolate_latest_media_turn(conversation)
         if removed_history_messages:
+            request_media = extract_media_payloads(conversation)
             log_event(
                 logger,
                 "media.history_reset",
@@ -487,6 +504,8 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
                 history_token_budget,
             )
         )
+        if dropped_history_messages:
+            request_media = extract_media_payloads(conversation)
         log_event(
             logger,
             "media.context_focused",
@@ -498,11 +517,17 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
         )
     conversation = strip_gateway_metadata(conversation)
 
-    if requires_gateway_media_preprocessing(
-        backend,
-        request_media,
-        media_settings,
-    ):
+    prepare_media = requires_gateway_media_preprocessing(backend, request_media, media_settings)
+    check_vision_policy = context_mode is None or backend == "vllm_deepseek"
+    if check_vision_policy and request_media.images:
+        # Check the current turn before rendering and any images about to be
+        # summarized. Older photos may still be discarded by context fitting.
+        active_conversation, _ = scope_media_history(conversation, keep_active_tool_media=True)
+        if prepare_media or extract_media_payloads(active_conversation).images:
+            validate_vision(model_path)
+            check_vision_policy = False
+
+    if prepare_media:
         media_kind = "pdf" if request_media.pdfs else (
             "video" if request_media.videos else "audio"
         )
@@ -560,9 +585,15 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
         else None,
     )
     media = extract_media_payloads(conversation)
+    video_plans = None
+    if backend == "vllm_multimodal" and media.videos:
+        active_turn, _ = isolate_latest_media_turn(conversation)
+        active_remote_urls = {video.data for video in extract_media_payloads(active_turn).videos
+                              if video.data.startswith(("http://", "https://"))}
+        video_plans = await run_cpu(video_context_plans, model_path, media.videos, active_remote_urls, media_settings)
     initial_prompt, initial_tokens, reserved_media_tokens = await run_cpu(
         _measure_prompt, tokenizer, conversation, tools, media_settings,
-        reasoning_settings.enable_thinking,
+        reasoning_settings.enable_thinking, video_plans=video_plans,
     )
     # Reserve the normal output budget before applying configured compression.
     # Disabled compression and Responses retain their automatic input-preserving
@@ -579,10 +610,10 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
             prefilled_thinking=reasoning_settings.prefills_thinking)
     automatic_compression = (requested is None and context_mode is None
                              and context_settings.mode != "disabled")
-    refit_image_reserve = (backend == "vllm_deepseek" and bool(request_media.images)
-                          and context_settings.mode == "truncate")
-    # A dropped DeepSeek image can free context for the full output reserve.
-    if automatic_compression and (desired_default < usable_context or refit_image_reserve):
+    refit_media_reserve = (context_settings.mode == "truncate"
+                           and (bool(video_plans) or (backend == "vllm_deepseek" and bool(request_media.images))))
+    # A dropped visual attachment can free context for the full output reserve.
+    if automatic_compression and (desired_default < usable_context or refit_media_reserve):
         reserve = desired_default
     # When the default itself cannot fit, still let compression make room for
     # the caller's reasoning budget and final answer.
@@ -596,14 +627,15 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
             reserve = minimum_output
     context_started_at = time.monotonic()
     try:
-        if context_mode is not None or refit_image_reserve:
+        if context_mode is not None or refit_media_reserve:
             context_preparation = await run_cpu(_prepare_responses_context,
                 tokenizer, conversation, tools, limits.context_window,
                 reserve,
                 context_settings, media_settings,
                 reasoning_settings.enable_thinking,
                 initial=(initial_prompt, initial_tokens, reserved_media_tokens),
-                minimum_output_tokens=fallback_output)
+                minimum_output_tokens=fallback_output,
+                video_plans=video_plans)
         else:
             context_preparation = await prepare_conversation_context(
                 model_name=request.model,
@@ -662,24 +694,31 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
     media = extract_media_payloads(conversation)
     if backend == 'vllm_deepseek':
         validate_media(tokenizer._deepseek_vision_policy, media)
+    if check_vision_policy and media.images:
+        validate_vision(model_path)
+    if video_plans:
+        try:
+            media = apply_video_context_plans(media, video_plans)
+        except VllmMediaProcessingError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     if backend in {"vllm_multimodal", "vllm_deepseek"} and media.has_any:
         media = await materialize_native_remote_media(model_path, media)
     if backend == "vllm_multimodal" and media.has_any:
-        native_settings = load_vllm_media_settings(model_path)
         media = replace(
             media,
             parameters={
-                "image_max_pixels": native_settings.image_max_pixels,
-                "video_fps": native_settings.video_fps,
-                "video_max_frames": native_settings.video_max_frames,
-                "video_max_pixels": native_settings.video_max_pixels,
-                "pdf_dpi": native_settings.pdf_dpi,
-                "pdf_max_pixels": native_settings.pdf_max_pixels,
+                "image_max_pixels": media_settings.image_max_pixels,
+                "video_fps": media_settings.video_fps,
+                "video_max_frames": media_settings.video_max_frames,
+                "video_max_pixels": media_settings.video_max_pixels,
+                "pdf_dpi": media_settings.pdf_dpi,
+                "pdf_max_pixels": media_settings.pdf_max_pixels,
             },
         )
     images = [payload.data for payload in media.images]
     reserved_media_tokens = await run_cpu(_additional_media_tokens,
-        tokenizer, conversation, tools, media_settings, reasoning_settings.enable_thinking, prompt_tokens)
+        tokenizer, conversation, tools, media_settings, reasoning_settings.enable_thinking, prompt_tokens,
+        video_plans=video_plans)
     budget = choose_budget(limits, requested, prompt_tokens=prompt_tokens,
                            media_tokens=reserved_media_tokens,
                            safety_margin=context_settings.safety_margin_tokens)

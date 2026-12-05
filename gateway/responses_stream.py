@@ -129,6 +129,14 @@ async def response_events(request: ResponsesRequest, stream: GenerationStream,
         for item in output:
             item["status"] = "incomplete"
         yield emit("error", **error)
-        yield emit("response.failed", response=snapshot("failed", error=error))
+        # The standalone event accepts Gateway codes. ResponseError in the
+        # terminal snapshot uses the SDK's narrower enum.
+        failure = {
+            "code": "invalid_prompt" if error["type"] == "invalid_request_error" else "server_error",
+            "message": error["message"],
+            "param": error["param"],
+            "type": error["type"],
+        }
+        yield emit("response.failed", response=snapshot("failed", error=failure))
     finally:
         await stream.aclose()

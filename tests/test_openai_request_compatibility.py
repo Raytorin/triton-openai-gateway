@@ -46,7 +46,7 @@ def test_chat_unsupported_controls_fail_before_generation(monkeypatch, controls)
     monkeypatch.setattr(api, "generate", generate)
     response = TestClient(api.app).post("/v1/chat/completions", json={**CHAT, **controls})
     assert response.status_code == 400, response.text
-    assert next(iter(controls)) in response.text
+    assert response.json()["error"]["param"] == next(iter(controls))
     generate.assert_not_called()
 
 
@@ -67,11 +67,11 @@ def test_request_validation_does_not_echo_nonfinite_numbers(route, body, field):
         route, content=body, headers={"content-type": "application/json"},
     )
 
-    assert response.status_code == 422
-    errors = response.json()["detail"]
-    assert errors
-    assert all(error["loc"][:2] == ["body", field] for error in errors)
-    assert all(error.keys() == {"type", "loc", "msg"} for error in errors)
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["type"] == "invalid_request_error"
+    assert error["param"].split(".")[0] == field
+    assert error.keys() == {"message", "type", "param", "code"}
 
 
 def test_responses_nonfinite_validation_keeps_bad_request_envelope():

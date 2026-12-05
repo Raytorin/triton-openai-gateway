@@ -119,6 +119,8 @@ class GenerateRequest(RequestBase):
         self.prompt_preparer = prompt_preparer
         self.before_submit = before_submit
         self.vision_usage = None
+        self._prompt_tokens = None
+        self._cached_tokens = None
         # Attributes for generate requests
         if lora_repository is not None:
             self.lora_repository = lora_repository
@@ -307,6 +309,9 @@ class GenerateRequest(RequestBase):
         completion_logged = False
         try:
             async for response in response_iterator:
+                if not response.finished and self.additional_outputs.get("return_generation_metadata"):
+                    # Nonstreaming callers only get the final snapshot.
+                    self._observe_prompt_usage(response)
                 choices_with_text.update(
                     output.index for output in response.outputs if output.text
                 )
@@ -375,9 +380,23 @@ class GenerateRequest(RequestBase):
                 duration_ms=round((time.monotonic() - started_at) * 1000, 3),
             )
 
+    def _observe_prompt_usage(self, request_output: RequestOutput) -> None:
+        prompt_token_ids = request_output.prompt_token_ids
+        if prompt_token_ids is not None:
+            self._prompt_tokens = len(prompt_token_ids)
+        cached_tokens = getattr(request_output, "num_cached_tokens", None)
+        if cached_tokens is not None:
+            if (type(cached_tokens) is not int or cached_tokens < 0
+                    or self._cached_tokens is not None and cached_tokens < self._cached_tokens):
+                raise ValueError("Invalid cached prompt token count from vLLM")
+            self._cached_tokens = cached_tokens
+        if (self._cached_tokens is not None and self._prompt_tokens is not None
+                and self._cached_tokens > self._prompt_tokens):
+            raise ValueError("Cached prompt token count exceeds the prompt token count")
+
     def _generation_metadata(self, request_output: RequestOutput) -> dict:
         """Describe the cumulative engine snapshot independently of wire deltas."""
-        prompt_token_ids = request_output.prompt_token_ids
+        self._observe_prompt_usage(request_output)
         outputs = []
         for output in request_output.outputs:
             token_ids = output.token_ids
@@ -394,10 +413,9 @@ class GenerateRequest(RequestBase):
         return {
             "version": 1,
             "finished": bool(request_output.finished),
-            "prompt_tokens": (
-                len(prompt_token_ids) if prompt_token_ids is not None else None
-            ),
+            "prompt_tokens": self._prompt_tokens,
             "outputs": outputs,
+            **({"cached_tokens": self._cached_tokens} if self._cached_tokens is not None else {}),
             **({"vision_usage": self.vision_usage} if self.vision_usage is not None else {}),
         }
 

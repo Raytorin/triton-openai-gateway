@@ -15,9 +15,10 @@ Chat, Responses, LoRA selection and admission use one generation service.
 | `input_text`, `output_text` | Text parts, including replay of returned assistant messages |
 | `refusal`, `phase` | Assistant history can contain a refusal part and an optional `commentary` or `final_answer` phase. The model template can use the phase |
 | `input_image.image_url` | HTTP(S) or image data URL; user messages only |
-| `tools` | Client-executed `function` definitions: name, description, parameters, strict=false/null |
+| `tools` | Client-executed functions. Supported `strict: true` schemas are checked before a call is returned |
 | `tool_choice` | auto, none, required, or `{type: function, name: ...}` |
-| `function_call`, `function_call_output` | Replay calls and string outputs with matching `call_id`; duplicate/unmatched calls rejected |
+| `function_call`, `function_call_output` | Replay calls with matching `call_id`. Outputs can be strings or lists of `input_text` parts |
+| `include` | Omitted, null, or an empty list. A nonempty list returns HTTP 400 |
 | `text.format` | text, json_object, or json_schema with name/schema/strict; requires backend support for constrained output |
 | `temperature`, `top_p` | Passed to the existing sampling layer |
 | `max_output_tokens` | Positive integer or null; shared budget with Chat |
@@ -30,23 +31,32 @@ Chat, Responses, LoRA selection and admission use one generation service.
 | `reasoning.effort` | Uses the model's allowed values and aliases, as in Chat. Omitted/null keeps the model default |
 | `parallel_tool_calls` | `false` permits at most one call per response. Omitted, `null` or `true` permits multiple |
 
-Unsupported fields return 400 before inference: built-in tools, strict function
-argument enforcement, file_id, input audio/video/PDF, text verbosity, nonempty
+Unsupported fields return 400 before inference: built-in tools, file_id,
+input audio/video/PDF, text verbosity, nonempty
 reasoning settings other than effort, previous_response_id, conversation, store=true, background=true.
 Use Chat for audio/video/PDF. Retrieval/deletion/cancellation by response ID,
 Conversations, compact, generated audio/images and legacy `/v1/completions`
 are not supported. Functions execute in the client, never in the gateway.
 
 The gateway checks function names, the requested tool choice and the call count
-before reporting successful completion. A violation returns 502 or
-`response.failed` once SSE has started. Function arguments use best-effort
-generation. The returned definition reports `strict:false` when strict is
-omitted or null. Explicit `strict:true` returns 400.
+before reporting successful completion. The returned definition reports
+`strict: false` when strict is omitted or null. With `strict: true` the model
+generates candidate arguments normally and the gateway validates the whole
+object against the schema before delivering the call. Objects must require
+every declared property and set `additionalProperties: false`. The supported
+subset includes nested objects and arrays, nullable types, `anyOf`, enums,
+basic size and numeric bounds, and local `$ref` references. Decimal literals in
+HTTP request schemas use double precision during JSON parsing. Unsupported schemas
+return HTTP 400. Invalid generated calls return HTTP 502 or `response.failed`
+after SSE starts. When a strict function is available, tool-call deltas are
+buffered for validation while text can still stream.
 
 **Deliberate default difference:** omitted `store` means **false**. Every turn
 must contain its own history; IDs do not identify retrievable server objects.
-Include each returned function call and its output in the next input. Calls and
-outputs must precede the next message. Keep the original `arguments` string
+Include the returned output items and matching function results in the next
+input. Assistant text from the same response can follow its call in this
+history. Include all function results before the next user or system message.
+Keep the original `arguments` string
 when replaying a call to retain numeric precision. Instructions are supplied by
 the caller.
 
@@ -86,12 +96,17 @@ known token counts; LiteLLM recognizes it as `ContextWindowExceededError`.
 and the safety margin. Their `budget_tokens` sum is a context reservation, not
 actual token usage. Unknown backend counts are omitted. Once SSE has started,
 Chat emits an error frame; Responses emits `error` and `response.failed` with the
-same context code and message. Internal backend diagnostics are not included in
-these context errors.
+context code in the standalone `error` event. The terminal response uses
+`invalid_prompt` and preserves the message. Internal backend diagnostics stay
+in the logs.
 
 The gateway uses token counts and finish metadata when the backend advertises
 them. Otherwise it estimates usage and limit detection by retokenizing the
 text. `X-Token-Usage-Source: backend-preferred` identifies this policy.
+In Responses, `usage.input_tokens_details.cached_tokens_source` indicates
+whether the backend reported a prefix-cache hit count. With `unavailable`,
+the zero is a placeholder for the SDK. The cache-write counter also uses a
+zero with `cache_write_tokens_source: unavailable`.
 `X-Output-Token-Limit` and `X-Output-Token-Limit-Source` report the selected budget. Raw thinking is never
 presented as an OpenAI reasoning summary. See [configuration](configuration.md)
 for defaults, caps and mandatory runtime context configuration. A complete
@@ -185,7 +200,10 @@ is classified as a call or plain content at completion. The legacy Python
 token counts when available. The stream carries text and function-call events.
 
 Errors before headers use an HTTP error envelope. Errors after headers emit
-`error`, then `response.failed`. Partial output is marked incomplete, and a
+`error`, then `response.failed`. The first event carries the gateway error code.
+The terminal response uses an OpenAI `ResponseError` code, for example
+`server_error` for a generation timeout or `invalid_prompt` for context overflow.
+Partial output is marked incomplete, and a
 failed stream has no final usage. Public errors omit backend diagnostics.
 Disconnect closes the backend iterator and
 releases admission, including during request preparation. gRPC cancellation is
@@ -202,10 +220,9 @@ Client versions and routing affect forwarded parameters and events:
 | Path | Behavior |
 | --- | --- |
 | Direct gateway | Preserves explicit positive limits; rejects zero, booleans and negative values |
-| LiteLLM proxy 1.97.0 / 1.103.0, normal `openai/` route | Raises `max_output_tokens` from 1–15 to 16; also converts zero, negative integers and booleans to 16 |
-| LiteLLM SDK 1.103.0, `litellm.responses` | Applies the same limit conversion; `drop_params=false` does not disable it |
-| LiteLLM SDK 1.103.0, incomplete stream | For an incomplete response with no visible text, may relabel the terminal event as `response.completed` while keeping `response.status=incomplete` and reason `max_output_tokens` |
-| OpenAI SDK 2.54.0, `get_final_response()` | Requires `response.completed` and raises RuntimeError on `response.incomplete`; consume terminal events as in the example above |
+| LiteLLM 1.112.0, `litellm.responses` | Raises `max_output_tokens` from 1–15 to 16. It also converts `true` to 16. The gateway rejects 0, negative integers and `false` |
+| LiteLLM 1.112.0, incomplete stream | Preserves the `response.incomplete` event and reason `max_output_tokens` in the tested SDK route |
+| OpenAI SDK 3.62.2, `get_final_response()` | Requires `response.completed`. Consume terminal events directly to handle `response.incomplete` |
 
 To preserve gateway parameters, use a separate
 [LiteLLM passthrough route](../examples/litellm.responses-passthrough.yaml).

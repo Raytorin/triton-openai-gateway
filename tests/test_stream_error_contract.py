@@ -70,7 +70,7 @@ def test_generation_timeout_preserves_stream_error_contract(monkeypatch, route, 
         assert [event["type"] for event in parsed[-2:]] == ["error", "response.failed"]
         assert parsed[-2]["code"] == TIMEOUT_ERROR["code"]
         terminal = parsed[-1]["response"]
-        assert terminal["error"] == TIMEOUT_ERROR
+        assert terminal["error"] == {**TIMEOUT_ERROR, "code": "server_error"}
         assert terminal["usage"] is None
         assert terminal["output"][0]["status"] == "incomplete"
         assert terminal["output"][0]["content"][0]["text"] == "Partial answer"

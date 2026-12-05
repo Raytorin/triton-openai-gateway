@@ -203,7 +203,8 @@ Triton 26.10/vLLM `structured_outputs` для backend `vllm` и
     "pdf_chunk_pages": 2,
     "video_fps": 1.0,
     "video_max_frames": 32,
-    "audio_asr_model": ""
+    "audio_asr_model": "",
+    "audio_max_seconds": 600
   }
 }
 ```
@@ -217,7 +218,7 @@ Triton 26.10/vLLM `structured_outputs` для backend `vllm` и
 | `pdf_*` | Режим извлечения, rendering, chunking и reduce limits PDF |
 | `pdf_rag` | Опциональная embedding-модель и параметры retrieval |
 | `video_*` | FPS, число кадров, pixel budget и размер чанка |
-| `audio_*` | Локальная ASR-модель, device и overlap чанков |
+| `audio_*` | Локальная ASR-модель, устройство, перекрытие чанков и лимит длительности аудио |
 | `max_remote_media_bytes` | Лимит скачивания remote content |
 | `context_compression` | Политика переполнения контекста, rolling summary и fallback |
 | `rerank` | Лимиты выполнения, стратегии после scoring и опциональный SQLite source |
@@ -227,6 +228,20 @@ Triton 26.10/vLLM `structured_outputs` для backend `vllm` и
 `pdf_rag.embedding_model` должен содержать имя embedding-модели, уже загруженной
 в том же Triton. Retrieval используется только для PDF, из которых удалось
 извлечь достаточный объём текста.
+
+Значение `generation.supports_vision: false` запрещает передавать изображения
+в Chat Completions и Responses. Gateway возвращает HTTP 400.
+
+Для MP4, который Chat передаёт напрямую модели, Gateway рассчитывает резерв
+контекста по выбранным кадрам, если может проверить параметры видеопроцессора.
+В остальных случаях резерв определяется лимитами кадров и пикселей.
+
+Когда Chat использует локальный ASR, `vllm_multimodal.audio_max_seconds`
+ограничивает суммарную длительность всех декодированных аудиовложений.
+По умолчанию действует лимит 600 секунд. Переменная
+`VLLM_MEDIA_AUDIO_MAX_SECONDS` имеет приоритет над настройкой модели.
+Верхнюю границу задаёт `VLLM_MULTIMODAL_MAX_AUDIO_SECONDS`. При превышении
+лимита Gateway возвращает HTTP 413 до инференса.
 
 ### Гибридные и sparse embeddings
 

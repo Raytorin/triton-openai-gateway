@@ -190,7 +190,7 @@ async def test_streaming_budget_without_engine_config_is_http_400_before_transpo
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_module.app), base_url="http://test") as client:
         response = await client.post(path, json=body)
     assert response.status_code == 400
-    detail = response.json()["detail"] if protocol == "chat" else response.json()["error"]["message"]
+    detail = response.json()["error"]["message"]
     assert "reasoning_config" in detail
     assert endpoint.client.records == []
     assert "text/event-stream" not in response.headers.get("content-type", "")

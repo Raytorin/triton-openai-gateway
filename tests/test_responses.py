@@ -28,13 +28,45 @@ def test_json_contract_and_defaults(path):
     assert data["object"] == "response" and data["id"].startswith("resp_")
     assert data["output"][0]["content"][0]["text"] == "Hello"
     assert data["usage"] == {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7,
-        "input_tokens_details": {"cached_tokens": 0}, "output_tokens_details": {"reasoning_tokens": 0}}
+        "input_tokens_details": {"cached_tokens": 0, "cached_tokens_source": "unavailable",
+            "cache_write_tokens": 0, "cache_write_tokens_source": "unavailable"},
+        "output_tokens_details": {"reasoning_tokens": 0}}
     assert data["store"] is False and data["max_output_tokens"] == 4096
     assert data["reasoning"] == {"effort": None, "summary": None}
     assert response.headers["x-token-usage-source"] == "estimated"
     assert response.headers["x-request-id"]
     assert generate.call_args.kwargs == {"context_mode": "disabled"}
     assert generate.call_args.args[0].max_completion_tokens is None
+
+
+@pytest.mark.parametrize("cached_tokens", [0, 4])
+def test_responses_usage_preserves_authoritative_cached_count(cached_tokens):
+    generated = result()
+    generated.usage["prompt_tokens_details"] = {"cached_tokens": cached_tokens}
+    with patch("gateway.responses.generation.generate", AsyncMock(return_value=generated)):
+        response = TestClient(app).post("/v1/responses", json={"model": "test", "input": "Hello"})
+    assert response.json()["usage"]["input_tokens_details"] == {
+        "cached_tokens": cached_tokens, "cached_tokens_source": "backend",
+        "cache_write_tokens": 0, "cache_write_tokens_source": "unavailable",
+    }
+
+
+@pytest.mark.parametrize("include", [None, []])
+def test_agents_sdk_empty_include_is_accepted(include):
+    with patch("gateway.responses.generation.generate", AsyncMock(return_value=result())) as generate:
+        response = TestClient(app).post("/v1/responses",
+            json={"model": "test", "input": "Hello", "include": include, "tools": [], "store": False})
+    assert response.status_code == 200, response.text
+    generate.assert_awaited_once()
+
+
+def test_nonempty_include_is_explicitly_unsupported():
+    with patch("gateway.responses.generation.generate", AsyncMock()) as generate:
+        response = TestClient(app).post("/v1/responses",
+            json={"model": "test", "input": "Hello", "include": ["reasoning.encrypted_content"]})
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["message"] == "Nonempty include is not supported"
+    generate.assert_not_called()
 
 
 @pytest.mark.parametrize("reasoning", [None, {}, {"effort": None}])
@@ -195,11 +227,140 @@ def test_function_roundtrip_and_structured_output_mapping():
     assert chat.lora_name == "adapter"
 
 
+@pytest.mark.parametrize("parts,supported", [
+    ([{"type": "input_text", "text": "first"}, {"type": "input_text", "text": "second"}], True),
+    ([{"type": "input_text", "text": "first"}, {"type": "input_image", "image_url": "https://example.org/a.png"}], False),
+])
+def test_function_output_supports_ordered_text_parts_without_ignoring_media(parts, supported):
+    from gateway.prompt import build_conversation
+
+    with patch("gateway.responses.generation.generate", AsyncMock(return_value=result())) as generate:
+        response = TestClient(app).post("/v1/responses", json={"model": "test", "input": [
+            {"role": "user", "content": "Weather?"},
+            {"type": "function_call", "call_id": "call_a", "name": "weather", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_a", "output": parts},
+        ]})
+    if supported:
+        assert response.status_code == 200, response.text
+        assert build_conversation(generate.call_args.args[0].messages)[-1] == {
+            "role": "tool", "content": "first\nsecond", "tool_call_id": "call_a",
+        }
+    else:
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["message"] == "Only input_text parts are supported in function_call_output.output"
+        generate.assert_not_called()
+
+
 @pytest.mark.parametrize("url", ["https://example.org/a.png", "data:image/png;base64,aGVsbG8="])
 def test_image_mapping(url):
     request = ResponsesRequest(model="test", input=[{"role": "user", "content": [
         {"type": "input_text", "text": "Describe"}, {"type": "input_image", "image_url": url}]}])
     assert to_chat(request).messages[0].content[1] == {"type": "image_url", "image_url": {"url": url, "detail": "auto"}}
+
+
+def _photo_data_url():
+    from base64 import b64encode
+    from io import BytesIO
+    from PIL import Image
+
+    image = BytesIO()
+    Image.new("RGB", (8, 6), "blue").save(image, format="PNG")
+    return "data:image/png;base64," + b64encode(image.getvalue()).decode()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("protocol", ["chat", "responses"])
+@pytest.mark.parametrize("supports_vision,expected_status", [(False, 400), ("false", 500)])
+async def test_live_photo_honors_explicit_vision_config(endpoint, protocol, supports_vision, expected_status):
+    import json
+
+    settings_path = endpoint.path / "gateway.json"
+    settings = json.loads(settings_path.read_text())
+    settings["generation"] = {"supports_vision": supports_vision}
+    settings_path.write_text(json.dumps(settings))
+    photo = _photo_data_url()
+    if protocol == "chat":
+        path = "/v1/chat/completions"
+        request = {"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": photo}}]}]}
+    else:
+        path = "/v1/responses"
+        request = {"input": [{"role": "user", "content": [
+            {"type": "input_image", "image_url": photo}]}]}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(path, json={"model": "budget-http", **request})
+    assert response.status_code == expected_status, response.text
+    assert endpoint.client.records == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("historical", [False, True])
+async def test_chat_keeps_legacy_images_and_ignores_scoped_out_photos(endpoint, historical):
+    import json
+
+    photo = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": _photo_data_url()}}]}
+    messages = [photo]
+    if historical:
+        settings_path = endpoint.path / "gateway.json"
+        settings = json.loads(settings_path.read_text())
+        settings["generation"] = {"supports_vision": False}
+        settings_path.write_text(json.dumps(settings))
+        messages += [{"role": "assistant", "content": "An old photo."},
+                     {"role": "user", "content": "Answer a text question."}]
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/v1/chat/completions", json={"model": "budget-http", "messages": messages})
+    assert response.status_code == 200, response.text
+    record, = endpoint.client.records
+    assert ("<|image_pad|>" in record["prompt"]) is (not historical)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("remove_history", [False, True])
+async def test_chat_vision_policy_follows_the_retained_full_history(endpoint, remove_history):
+    import json
+
+    settings_path = endpoint.path / "gateway.json"
+    settings = json.loads(settings_path.read_text())
+    settings["generation"] = {"supports_vision": False}
+    settings["vllm_multimodal"] = {"media_history_mode": "all", "focus_current_media": False}
+    settings["context_compression"]["mode"] = "truncate" if remove_history else "disabled"
+    settings_path.write_text(json.dumps(settings))
+    old_text = "old report " * (9000 if remove_history else 1)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/v1/chat/completions", json={"model": "budget-http",
+            "max_completion_tokens": 128, "messages": [
+                {"role": "user", "content": [{"type": "text", "text": old_text},
+                    {"type": "image_url", "image_url": {"url": _photo_data_url()}}]},
+                {"role": "assistant", "content": "An old photo."},
+                {"role": "user", "content": "Answer a new text question."},
+            ]})
+    if remove_history:
+        assert response.status_code == 200, response.text
+        record, = endpoint.client.records
+        assert "<|image_pad|>" not in record["prompt"]
+    else:
+        assert response.status_code == 400, response.text
+        assert endpoint.client.records == []
+
+
+@pytest.mark.anyio
+async def test_chat_disabled_photo_cannot_reach_extended_media_preprocessing(endpoint, monkeypatch):
+    import json
+    from gateway import generation
+
+    settings_path = endpoint.path / "gateway.json"
+    settings = json.loads(settings_path.read_text())
+    settings["generation"] = {"supports_vision": False}
+    settings_path.write_text(json.dumps(settings))
+    preprocess = AsyncMock(return_value=[{"role": "user", "content": "Media evidence."}])
+    monkeypatch.setattr(generation, "prepare_vllm_media_conversation", preprocess)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/v1/chat/completions", json={"model": "budget-http", "messages": [
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": _photo_data_url()}},
+                {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}]}]})
+    assert response.status_code == 400, response.text
+    preprocess.assert_not_called()
+    assert endpoint.client.records == []
 
 
 def test_incomplete_hides_raw_reasoning():
@@ -355,8 +516,11 @@ def test_truncation_preserves_latest_tools_and_recalculates_media(tmp_path):
     assert caught.value.error["details"]["reserved_media_tokens"] > 0
 
 
-@pytest.mark.parametrize("backend", ["python", "http", "vllm", "native_multimodal"])
-def test_mixed_text_tool_stream_can_be_replayed(backend):
+@pytest.mark.parametrize("backend,tool_first", [
+    ("python", False), ("http", False), ("vllm", False), ("native_multimodal", False),
+    ("http", True), ("vllm", True), ("native_multimodal", True),
+])
+def test_mixed_text_tool_stream_can_be_replayed(backend, tool_first):
     from types import SimpleNamespace
     from gateway import triton_client as tc
     from gateway.generation_types import generation_stream
@@ -385,9 +549,11 @@ def test_mixed_text_tool_stream_can_be_replayed(backend):
             *args, sampling, MediaPayloads([], [], [], [], []), chat.tools)
         infer_name = "stream_triton_text_deltas"
     stream = generation_stream(source, media_type="text/event-stream", headers={})
-    generated = ('I will check both cities. '
+    prose = 'I will check both cities.'
+    calls = (
         '<tool_call>{"name":"weather","arguments":{"city":"Paris"}}</tool_call>'
         '<tool_call>{"name":"weather","arguments":{"city":"London"}}</tool_call>')
+    generated = calls + prose if tool_first else prose + " " + calls
     async def backend_deltas(*args, **kwargs):
         for fragment in (generated[:65], generated[65:110], generated[110:]):
             yield fragment
@@ -401,19 +567,30 @@ def test_mixed_text_tool_stream_can_be_replayed(backend):
     events = decoded_events(first)
     assert events[-1]["type"] == "response.completed"
     output = events[-1]["response"]["output"]
-    assert [item["type"] for item in output] == ["message", "function_call", "function_call"]
-    assert output[0]["content"][0]["text"].rstrip() == "I will check both cities."
+    assert [item["type"] for item in output] == (
+        ["function_call", "function_call", "message"] if tool_first
+        else ["message", "function_call", "function_call"]
+    )
+    message = output[-1] if tool_first else output[0]
+    assert message["content"][0]["text"].rstrip() == prose
     added = [event["item"] for event in events if event["type"] == "response.output_item.added"]
     assert [item["id"] for item in added] == [item["id"] for item in output]
+    calls = [item for item in output if item["type"] == "function_call"]
     history = [{"role": "user", "content": "Weather?"}, *output,
         *({"type": "function_call_output", "call_id": item["call_id"], "output": "sunny"}
-          for item in reversed(output[1:]))]
+          for item in reversed(calls))]
     with patch("gateway.responses.generation.generate", AsyncMock(return_value=result())) as generate:
         second = client.post("/v1/responses", json={"model": "test", "input": history, "tools": request.tools})
     assert second.status_code == 200, second.text
     messages = generate.call_args.args[0].messages
-    assert [m.role for m in messages] == ["user", "assistant", "assistant", "tool", "tool"]
-    assert [m.tool_call_id for m in messages[-2:]] == [item["call_id"] for item in reversed(output[1:])]
+    assert [m.role for m in messages] == (
+        ["user", "assistant", "tool", "tool"] if tool_first
+        else ["user", "assistant", "assistant", "tool", "tool"]
+    )
+    assert [m.tool_call_id for m in messages[-2:]] == [item["call_id"] for item in reversed(calls)]
+    if tool_first:
+        assert messages[1].content == [{"type": "text", "text": prose}]
+        assert [call["id"] for call in messages[1].tool_calls] == [item["call_id"] for item in calls]
     # A new user turn still cannot interrupt outstanding function calls.
     with patch("gateway.responses.generation.generate", AsyncMock()) as generate:
         invalid = client.post("/v1/responses", json={"model": "test", "input": [
@@ -434,6 +611,16 @@ def test_function_best_effort_fallback_is_explicit_without_mutating_request(stri
     assert chat.tools[0]["function"]["strict"] is False
     assert serialize_result(request, result())["tools"][0]["strict"] is False
     assert request.model_dump() == original
+
+
+def test_responses_function_strict_is_forwarded_and_echoed():
+    from gateway.responses import serialize_result
+
+    tool = {"type": "function", "name": "weather", "strict": True,
+        "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}
+    request = ResponsesRequest(model="test", input="Weather?", tools=[tool])
+    assert to_chat(request).tools[0]["function"]["strict"] is True
+    assert serialize_result(request, result())["tools"] == [tool]
 
 
 @pytest.mark.parametrize("parallel", [None, True, False])

@@ -14,10 +14,12 @@ import uuid
 from typing import Any
 
 from fastapi import HTTPException
+from starlette.responses import JSONResponse
 from starlette._utils import get_route_path
 
 from . import __version__
 from .audio_models import AUDIO_TRANSCRIPTIONS_PATH, MAX_AUDIO_FILE_BYTES
+from .openai_errors import inference_error, is_openai_route, openai_error
 from .metrics import (
     HTTP_REQUEST_BODY_BYTES,
     HTTP_REQUEST_DURATION,
@@ -298,7 +300,7 @@ class RequestContextMiddleware:
             status_code = 413
             body_bytes = content_length
             detail = f"Request body is {content_length} bytes; maximum is {body_limit} bytes"
-            body = json.dumps(_body_limit_payload(detail, is_audio_upload)).encode("utf-8")
+            body = json.dumps(_body_limit_payload(detail, route_path)).encode("utf-8")
             await send(
                 {
                     "type": "http.response.start",
@@ -361,7 +363,7 @@ class RequestContextMiddleware:
         except RequestBodyTooLarge as exc:
             status_code = 413
             if not response_started:
-                body = json.dumps(_body_limit_payload(exc.detail, is_audio_upload)).encode("utf-8")
+                body = json.dumps(_body_limit_payload(exc.detail, route_path)).encode("utf-8")
                 await send(
                     {
                         "type": "http.response.start",
@@ -392,7 +394,10 @@ class RequestContextMiddleware:
                     error=str(exc),
                     exc_info=(type(exc), exc, exc.__traceback__),
                 )
-            raise
+            if response_started or not isinstance(exc, Exception) or not is_openai_route(route_path):
+                raise
+            response = JSONResponse({"error": inference_error()}, status_code=500)
+            await response(scope, receive, send_with_context)
         finally:
             complete_request()
             reset_generation_telemetry(telemetry_state)
@@ -439,9 +444,9 @@ class RequestBodyTooLarge(HTTPException):
         )
 
 
-def _body_limit_payload(detail: str, is_audio_upload: bool) -> dict[str, Any]:
-    if is_audio_upload:
-        return {"error": {"message": detail, "type": "invalid_request_error", "param": None, "code": None}}
+def _body_limit_payload(detail: str, route_path: str) -> dict[str, Any]:
+    if is_openai_route(route_path):
+        return {"error": openai_error(detail)}
     return {"detail": detail}
 
 

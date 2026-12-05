@@ -13,10 +13,11 @@ from fastapi import FastAPI, HTTPException, Response, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette._utils import get_route_path
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __author__, __repository__, __version__
 from .admission import AdmissionLease
-from .audio_models import AUDIO_TRANSCRIPTIONS_PATH, load_audio_transcription_models
+from .audio_models import load_audio_transcription_models
 from .context_errors import ContextLengthExceeded
 from .cpu_work import run_cpu
 from .embeddings import (
@@ -52,6 +53,7 @@ from .schemas import (
     RerankRequest,
 )
 from .openai_contract import validate_chat_parameters
+from .openai_errors import ModelNotFound, OpenAIHTTPError, inference_error, is_openai_route, openai_error
 from .settings import EMBEDDING_MAX_CONCURRENCY, TOKENIZER_PRELOAD, logger
 from .triton_client import call_triton_embeddings, call_triton_hybrid_embeddings, call_triton_rerank, close_grpc_client, close_http_client, is_triton_ready, list_ready_triton_models
 from .tracing import shutdown_tracing
@@ -105,8 +107,8 @@ app.include_router(audio_transcriptions_router)
 app.include_router(responses_router)
 
 
-@app.exception_handler(HTTPException)
-async def log_http_exception(_request, exc: HTTPException):
+@app.exception_handler(StarletteHTTPException)
+async def log_http_exception(request: Request, exc: StarletteHTTPException):
     log_event(
         logger,
         "http.request.rejected" if exc.status_code < 500 else "http.request.error",
@@ -115,21 +117,25 @@ async def log_http_exception(_request, exc: HTTPException):
         status_code=exc.status_code,
         detail=str(exc.detail),
     )
-    is_audio_route = get_route_path(_request.scope) == AUDIO_TRANSCRIPTIONS_PATH
     if isinstance(exc, (ContextLengthExceeded, AudioTranscriptionError, GenerationTimeout)):
         content = {"error": exc.error}
-    elif is_audio_route or _request.url.path in {"/responses", "/v1/responses"}:
-        error_type = "invalid_request_error" if exc.status_code < 500 else "server_error"
-        if is_audio_route and exc.status_code == 429:
-            error_type = "rate_limit_error"
-        content = {"error": {"message": str(exc.detail), "type": error_type, "param": None, "code": None}}
+    elif is_openai_route(get_route_path(request.scope)):
+        if isinstance(exc, OpenAIHTTPError):
+            error = exc.error
+        elif exc.status_code >= 500:
+            error = inference_error()
+        elif exc.status_code == 429:
+            error = openai_error(str(exc.detail), kind="rate_limit_error", code="rate_limit_exceeded")
+        else:
+            error = openai_error(str(exc.detail))
+        content = {"error": error}
     else:
         content = {"detail": exc.detail}
     return JSONResponse(status_code=exc.status_code, content=content, headers=exc.headers)
 
 
 @app.exception_handler(RequestValidationError)
-async def log_request_validation_exception(_request, exc: RequestValidationError):
+async def log_request_validation_exception(request: Request, exc: RequestValidationError):
     diagnostics = [
         {
             "type": error.get("type"),
@@ -138,19 +144,25 @@ async def log_request_validation_exception(_request, exc: RequestValidationError
         }
         for error in exc.errors()
     ]
+    compatible = is_openai_route(get_route_path(request.scope))
+    status_code = 400 if compatible else 422
     log_event(
         logger,
         "http.request.validation_failed",
         "HTTP request validation failed",
         level=logging.WARNING,
-        status_code=422,
+        status_code=status_code,
         validation_errors=diagnostics,
     )
-    return JSONResponse(
-        status_code=400 if _request.url.path in {"/responses", "/v1/responses"} else 422,
-        content=({"error": {"message": "; ".join(str(e["msg"]) for e in diagnostics), "type": "invalid_request_error", "param": None, "code": None}}
-                 if _request.url.path in {"/responses", "/v1/responses"} else {"detail": diagnostics}),
-    )
+    if not compatible:
+        return JSONResponse(status_code=status_code, content={"detail": diagnostics})
+
+    first_location = diagnostics[0]["loc"] if diagnostics else []
+    field = first_location[1] if len(first_location) > 1 else None
+    # A JSON parse offset is not an API parameter name.
+    param = field if isinstance(field, str) else None
+    message = diagnostics[0]["msg"].removeprefix("Value error, ") if diagnostics else "Invalid request"
+    return JSONResponse(status_code=status_code, content={"error": openai_error(message, param=param)})
 
 
 async def _release_stream(
@@ -251,22 +263,28 @@ async def prometheus_metrics():
     return metrics_response()
 
 
-@app.get("/v1/models")
-async def list_models():
+async def _catalog_model_ids() -> list[str]:
     ready_models = await list_ready_triton_models()
     model_names = ready_models if ready_models is not None else registry.list_models()
     if audio_models := load_audio_transcription_models():
         model_names = list(dict.fromkeys([*model_names, *audio_models]))
-    models = [
-        {
-            "id": model_name,
-            "object": "model",
-            "created": 0,
-            "owned_by": "triton-openai-gateway",
-        }
-        for model_name in model_names
-    ]
-    return {"object": "list", "data": models}
+    return model_names
+
+
+def _model_object(model_id: str) -> dict:
+    return {"id": model_id, "object": "model", "created": 0, "owned_by": "triton-openai-gateway"}
+
+
+@app.get("/v1/models")
+async def list_models():
+    return {"object": "list", "data": [_model_object(model) for model in await _catalog_model_ids()]}
+
+
+@app.get("/v1/models/{model_id:path}")
+async def retrieve_model(model_id: str):
+    if model_id not in await _catalog_model_ids():
+        raise ModelNotFound(model_id)
+    return _model_object(model_id)
 
 
 @app.post("/v1/embeddings")

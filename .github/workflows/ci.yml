@@ -103,7 +103,10 @@ jobs:
         run: python tests/runtime_media_smoke.py
 
       - name: Validate citation metadata
-        run: cffconvert --validate
+        run: |
+          python -m venv "$RUNNER_TEMP/citation-venv"
+          "$RUNNER_TEMP/citation-venv/bin/python" -m pip install cffconvert==2.0.0
+          "$RUNNER_TEMP/citation-venv/bin/cffconvert" --validate
 
       - name: Summarize tests and coverage
         if: ${{ !cancelled() }}

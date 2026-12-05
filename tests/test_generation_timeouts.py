@@ -187,10 +187,12 @@ async def test_http_total_closes_upstream_during_downstream_backpressure(monkeyp
 
 @run_async
 async def test_http_completion_only_uses_absolute_limit(monkeypatch):
-    generation_timeouts(monkeypatch, first=0.02, total=0.10)
+    # If a first-token deadline were armed, it would expire immediately.
+    generation_timeouts(monkeypatch, first=0, total=5)
 
     async def handler(request):
-        await asyncio.sleep(delay)
+        if request.url.path.endswith("/stalled/generate"):
+            await asyncio.Event().wait()
         return httpx.Response(200, json={"text_output": "hello"})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -198,9 +200,9 @@ async def test_http_completion_only_uses_absolute_limit(monkeypatch):
             patch.object(tc, "get_http_client", return_value=client),
             patch.object(tc, "_supports_generation_metadata", AsyncMock(return_value=False)),
         ):
-            delay = 0.04
             assert await tc.call_triton("model", "input", {}) == "hello"
-            delay = 0.2
+            monkeypatch.setattr(tc, "REQUEST_TIMEOUT_SECONDS", 0.10)
             with pytest.raises(HTTPException) as raised:
-                await tc.call_triton("model", "input", {})
+                await asyncio.wait_for(tc.call_triton("stalled", "input", {}), timeout=2)
+    assert raised.value.status_code == 504
     assert raised.value.reason == "request_timeout"

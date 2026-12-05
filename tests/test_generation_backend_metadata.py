@@ -169,6 +169,30 @@ def metadata(response):
     return json.loads(tensor[0])
 
 
+@pytest.mark.parametrize("count", [0, 1])
+def test_metadata_uses_the_engine_cache_count_including_zero(backend, count):
+    request = generation_request(backend)
+    snapshot = engine_output(completion("x", [10]))
+    snapshot.num_cached_tokens = count
+    assert metadata(request.create_response(snapshot, {}, False))["cached_tokens"] == count
+
+
+def test_nonstreaming_terminal_response_retains_earlier_cache_facts(backend):
+    first = engine_output(completion("x", [10]))
+    first.num_cached_tokens = 1
+    terminal = engine_output(completion("xy", [10, 11], finish_reason="stop"),
+                             finished=True, prompt_ids=None)
+    request = generation_request(backend, snapshots=[first, terminal])
+
+    async def collect():
+        return [snapshot async for snapshot in request.execute()]
+
+    responses = asyncio.run(collect())
+    facts = metadata(request.create_response(responses[-1], {}, False))
+    assert facts["prompt_tokens"] == 2
+    assert facts["cached_tokens"] == 1
+
+
 def test_metadata_is_cumulative_while_legacy_counts_and_terminal_text_stay_delta(backend):
     request = generation_request(backend)
     snapshots = [

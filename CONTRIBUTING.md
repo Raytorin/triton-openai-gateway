@@ -46,7 +46,9 @@ python3.12 -m venv .venv
   --cov=backends/vllm_deepseek \
   --cov-fail-under=75
 .venv/bin/python tests/runtime_media_smoke.py
-.venv/bin/cffconvert --validate
+python3.12 -m venv .local/citation-venv
+.local/citation-venv/bin/python -m pip install cffconvert==2.0.0
+.local/citation-venv/bin/cffconvert --validate
 .venv/bin/python scripts/audit_dependencies.py
 ```
 
