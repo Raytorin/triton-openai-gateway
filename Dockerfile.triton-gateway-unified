@@ -2,41 +2,31 @@
 # SPDX-License-Identifier: Apache-2.0
 # Opt-in independent runtime track. The official/legacy Dockerfile is unchanged.
 ARG TRITON_IMAGE=nvcr.io/nvidia/tritonserver:26.10-vllm-python-py3@sha256:06803bff18e43379a7ecb4ce46feed537ca717c06c5472b354aec94bf20466e2
-ARG RUNTIME_IMAGE=triton-openai-gateway:deepseek-local
 ARG OS_IMAGE=ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852
 
 FROM ${TRITON_IMAGE} AS native
 COPY docker/unified/assemble-native.py /tmp/assemble-native.py
 RUN python3 /tmp/assemble-native.py --output /unified-root
 
-# A materialized, manifested artifact from Dockerfile.triton-gateway-deepseek.
-# Only its independent environment/toolkit are copied into the final image.
-FROM ${RUNTIME_IMAGE} AS inference
-
 FROM ${OS_IMAGE} AS unified
 ARG GATEWAY_VERSION=0.8.0
 ARG TRITON_IMAGE
-ARG RUNTIME_IMAGE
 ARG OS_IMAGE
 LABEL org.opencontainers.image.title="Triton OpenAI Gateway" \
       org.opencontainers.image.version="${GATEWAY_VERSION}" \
       org.opencontainers.image.source="https://github.com/Raytorin/triton-openai-gateway" \
       org.opencontainers.image.licenses="Apache-2.0" \
-      io.github.raytorin.runtime-track="unified-vllm032"
+      io.github.raytorin.runtime-track="unified-vllm034"
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl util-linux procps g++ \
-       libb64-0d libarchive13t64 libnuma1 libxml2 libcurl4t64 libssl3t64 libexpat1 libgomp1 \
+    && apt-get install -y --no-install-recommends ca-certificates curl util-linux procps g++ python3 \
+       libb64-0d libarchive13t64 libnuma-dev libxml2 libcurl4t64 libssl3t64 libexpat1 libgomp1 \
+       libgl1 libglib2.0-0t64 libsm6 libxext6 libibverbs-dev numactl \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=native /unified-root/ /
-COPY --from=inference /opt/envs/vllm032-cu129 /opt/envs/vllm032-cu129
-COPY --from=inference /opt/cuda/12.9 /opt/cuda/12.9
-COPY --from=inference /opt/runtime-artifacts/vllm032-cu129 /opt/runtime-artifacts/vllm032-cu129
-COPY --from=inference /opt/runtime-manifests/vllm032-cu129.json /opt/runtime-manifests/vllm032-cu129.base.json
 
-ENV PATH=/opt/envs/vllm032-cu129/bin:/opt/cuda/12.9/bin:/opt/tritonserver/bin:/opt/ffmpeg-safe/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    LD_LIBRARY_PATH=/opt/envs/vllm032-cu129/lib:/opt/tritonserver/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64 \
-    VIRTUAL_ENV=/opt/envs/vllm032-cu129 \
+ENV PATH=/opt/envs/vllm034-cu130/bin:/opt/cuda/13.0/bin:/opt/tritonserver/bin:/opt/ffmpeg-safe/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    LD_LIBRARY_PATH=/opt/envs/vllm034-cu130/lib:/opt/tritonserver/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64 \
+    VIRTUAL_ENV=/opt/envs/vllm034-cu130 \
     PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 \
     NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility,video \
     NVIDIA_REQUIRE_CUDA="cuda>=9.0" \
@@ -45,13 +35,62 @@ ENV PATH=/opt/envs/vllm032-cu129/bin:/opt/cuda/12.9/bin:/opt/tritonserver/bin:/o
     NVIDIA_PRODUCT_NAME="Triton Server" NVIDIA_TRITON_SERVER_VERSION=26.10 \
     TRITON_SERVER_VERSION=2.74.0 TRITON_SERVER_GPU_ENABLED=1
 
+# Match the native stub's CPython ABI. Install the published cu130 engine
+# wheels in a new environment, independent of the CUDA 13.4 Triton core.
+RUN --mount=type=bind,source=docker/unified/assemble-cuda.py,target=/tmp/assemble-cuda.py \
+    --mount=type=bind,source=docker/runtime-locks/vllm034-cu130.toolkit.json,target=/tmp/toolkit.json \
+    /usr/bin/python3 /tmp/assemble-cuda.py /tmp/toolkit.json /opt/cuda/13.0
+RUN curl -fLSs --retry 4 -o /tmp/unified-python.tar.gz \
+      'https://releases.astral.sh/github/python-build-standalone/releases/download/20261021/cpython-3.12.15%2B20261021-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz' \
+    && echo '6d7521138fd33afddc1ccd08abb007d9a2829e38117c2576f9efdc0ec73ce772  /tmp/unified-python.tar.gz' | sha256sum -c - \
+    && mkdir -p /opt/envs/vllm034-cu130 \
+    && tar -xzf /tmp/unified-python.tar.gz -C /opt/envs/vllm034-cu130 --strip-components=1 \
+    && rm -f /tmp/unified-python.tar.gz /opt/envs/vllm034-cu130/lib/python3.12/EXTERNALLY-MANAGED \
+    && printf '%s\n' 'export VIRTUAL_ENV=/opt/envs/vllm034-cu130' \
+       'export PATH="$VIRTUAL_ENV/bin:$PATH"' 'unset PYTHONHOME' > /opt/envs/vllm034-cu130/bin/activate \
+    && python3.12 -I -m ensurepip
+COPY docker/runtime-locks/vllm034-cu130.requirements.txt docker/runtime-locks/vllm034-cu130.inputs.json docker/runtime-locks/vllm034-cu130.toolkit.json docker/runtime-locks/vllm034-cu130.wheels.txt /opt/tritonserver/runtime-locks/
+COPY docker/runtime-locks/vllm034-cu130.kernel-artifacts.json /opt/runtime-artifacts/vllm034-cu130/kernel-artifacts.json
+RUN --mount=type=bind,source=docker/repair-decord-metadata.py,target=/tmp/repair-decord-metadata.py \
+    --mount=type=bind,source=docker/unified/fetch-wheels.py,target=/tmp/fetch-wheels.py \
+    --mount=type=cache,id=triton-unified-vllm034-wheelhouse,target=/tmp/unified-wheelhouse,sharing=locked \
+    python3.12 -I /tmp/fetch-wheels.py /opt/tritonserver/runtime-locks/vllm034-cu130.wheels.txt \
+       /opt/tritonserver/runtime-locks/vllm034-cu130.inputs.json /tmp/unified-wheelhouse \
+    && python3.12 -I -m pip --isolated install --no-cache-dir --no-index --find-links /tmp/unified-wheelhouse \
+       --no-deps --no-compile --require-hashes --only-binary=:all: \
+       -r /opt/tritonserver/runtime-locks/vllm034-cu130.requirements.txt \
+    && python3.12 -I -B /tmp/repair-decord-metadata.py --wheelhouse /tmp/unified-wheelhouse \
+       --root /opt/envs/vllm034-cu130 --artifacts /opt/runtime-artifacts/vllm034-cu130 \
+    && python3.12 -I -m pip check
+# JIT clients find these headers and linker names under CUDA_HOME. Resolve
+# cuBLAS and cuRAND to the exact libraries installed by the PyTorch lock.
+RUN cuda_wheels=/opt/envs/vllm034-cu130/lib/python3.12/site-packages/nvidia/cu13 \
+    && cp "$cuda_wheels"/include/cublas*.h "$cuda_wheels"/include/curand*.h /opt/cuda/13.0/include/ \
+    && for lib in cublas.so.13 cublasLt.so.13 curand.so.10; do \
+         test -f "$cuda_wheels/lib/lib$lib" || exit 1; \
+         printf 'INPUT ( %s )\n' "$cuda_wheels/lib/lib$lib" > "/opt/cuda/13.0/lib64/lib${lib%.*}"; \
+       done \
+    && printf '%s\n' '#include <cuda_runtime.h>' '#include <nvrtc.h>' '#include <cublas_v2.h>' \
+       '#include <cublasLt.h>' '#include <curand.h>' '#include <curand_kernel.h>' \
+       '__global__ void probe() {}' \
+       'int probe_libraries() {' \
+       '  cublasHandle_t blas; cublasLtHandle_t lt; curandGenerator_t rng;' \
+       '  return cublasCreate(&blas) + cublasLtCreate(&lt) + curandCreateGenerator(&rng, CURAND_RNG_PSEUDO_DEFAULT);' \
+       '}' > /tmp/cuda-probe.cu \
+    && /opt/cuda/13.0/bin/nvcc -arch=sm_90 --shared -Xcompiler -fPIC \
+       -L/opt/cuda/13.0/lib64 -lcublas -lcublasLt -lcurand /tmp/cuda-probe.cu -o /tmp/cuda-probe.so \
+    && /opt/cuda/13.0/bin/cuobjdump -lelf /tmp/cuda-probe.so \
+    && /opt/cuda/13.0/bin/nvdisasm --version \
+    && rm /tmp/cuda-probe.cu /tmp/cuda-probe.so
+
+COPY --from=native /unified-root/ /
 COPY backends/vllm_deepseek /opt/tritonserver/backends/vllm_deepseek
 COPY backends/vllm_multimodal /opt/tritonserver/backends/vllm_multimodal
 COPY backends/vllm_multimodal/utils/thinking_budget.py /opt/tritonserver/backends/vllm/utils/thinking_budget.py
 COPY docker/unified /opt/tritonserver/unified
 COPY docker/patch-native-thinking-budget.py /tmp/patch-native-thinking-budget.py
 COPY docker/deepseek-runtime-manifest.py docker/verify-deepseek-runtime.py /opt/tritonserver/tools/deepseek/
-COPY docker/runtime-locks/vllm032-cu129.requirements.txt docker/runtime-locks/vllm032-cu129.inputs.json docker/runtime-locks/unified-vllm032.requirements.txt docker/runtime-locks/unified-vllm032.inputs.json /opt/tritonserver/runtime-locks/
+COPY docker/runtime-locks/unified-vllm034.requirements.txt docker/runtime-locks/unified-vllm034.inputs.json /opt/tritonserver/runtime-locks/
 # Preserve NVIDIA's codec/licensing-constrained FFmpeg build for local ASR.
 # Ubuntu supplies only its shared OS dependencies, not a replacement FFmpeg.
 COPY --from=native /opt/ffmpeg-safe /opt/ffmpeg-safe
@@ -61,22 +100,24 @@ RUN apt-get update \
     && printf '%s\n' /opt/ffmpeg-safe/lib > /etc/ld.so.conf.d/ffmpeg-safe.conf \
     && ldconfig \
     && /opt/ffmpeg-safe/bin/ffmpeg -version >/dev/null
-# Verify the donor before applying the explicitly recorded gateway overlay.
-RUN python3 /opt/tritonserver/tools/deepseek/deepseek-runtime-manifest.py verify \
-       --manifest /opt/runtime-manifests/vllm032-cu129.base.json \
-    && python3 -I /opt/tritonserver/unified/launch.py --exec /opt/envs/vllm032-cu129/bin/python3.12 -m pip download \
+# Record the derived engine before applying the explicitly pinned overlay.
+RUN python3 /opt/tritonserver/tools/deepseek/deepseek-runtime-manifest.py create \
+       --root /opt/envs/vllm034-cu130 --cuda /opt/cuda/13.0 --kernels /opt/runtime-artifacts/vllm034-cu130 \
+       --inputs /opt/tritonserver/runtime-locks/vllm034-cu130.inputs.json \
+       --manifest /opt/runtime-manifests/vllm034-cu130.base.json
+RUN python3 -I /opt/tritonserver/unified/launch.py --exec /opt/envs/vllm034-cu130/bin/python3.12 -m pip download \
        --no-cache-dir --no-deps --require-hashes --only-binary=:all: --dest /tmp/unified-wheelhouse \
-       --index-url https://pypi.org/simple -r /opt/tritonserver/runtime-locks/unified-vllm032.requirements.txt
-RUN python3 -I /opt/tritonserver/unified/launch.py --exec /opt/envs/vllm032-cu129/bin/python3.12 -m pip install \
-       --no-cache-dir --no-index --find-links /tmp/unified-wheelhouse --only-binary=:all: --require-hashes \
-       -r /opt/tritonserver/runtime-locks/unified-vllm032.requirements.txt \
+       --index-url https://pypi.org/simple -r /opt/tritonserver/runtime-locks/unified-vllm034.requirements.txt \
+    && python3 -I /opt/tritonserver/unified/launch.py --exec /opt/envs/vllm034-cu130/bin/python3.12 -m pip install \
+       --no-cache-dir --no-index --find-links /tmp/unified-wheelhouse --no-compile --only-binary=:all: --require-hashes \
+       -r /opt/tritonserver/runtime-locks/unified-vllm034.requirements.txt \
     && rm -rf /tmp/unified-wheelhouse \
     && python3 /opt/tritonserver/unified/install.py --triton-root /opt/tritonserver \
     && printf '%s\n' /opt/tritonserver/lib /usr/local/cuda-13.4/targets/x86_64-linux/lib > /etc/ld.so.conf.d/triton-core.conf \
     && ldconfig \
     && python3 /tmp/patch-native-thinking-budget.py \
     && rm /tmp/patch-native-thinking-budget.py \
-    && python3 -I /opt/tritonserver/unified/launch.py --exec /opt/envs/vllm032-cu129/bin/python3.12 \
+    && python3 -I /opt/tritonserver/unified/launch.py --exec /opt/envs/vllm034-cu130/bin/python3.12 \
        /opt/tritonserver/unified/verify-environment.py --imports
 
 COPY gateway /opt/tritonserver/gateway
@@ -90,20 +131,23 @@ RUN chmod 0755 /usr/local/bin/watch_triton.sh /usr/local/bin/triton-gateway \
        /opt/nvidia/entrypoint.d/80-watch-triton.sh /opt/nvidia/entrypoint.d/90-triton-chat-gateway.sh \
        /opt/tritonserver/unified/entrypoint.sh \
     && python3 /opt/tritonserver/unified/compose-inputs.py \
-       --base-manifest /opt/runtime-manifests/vllm032-cu129.base.json \
-       --base-lock /opt/tritonserver/runtime-locks/vllm032-cu129.requirements.txt \
-       --base-inputs /opt/tritonserver/runtime-locks/vllm032-cu129.inputs.json \
-       --overlay-lock /opt/tritonserver/runtime-locks/unified-vllm032.requirements.txt \
-       --overlay-inputs /opt/tritonserver/runtime-locks/unified-vllm032.inputs.json \
-       --triton-image "${TRITON_IMAGE}" --runtime-image "${RUNTIME_IMAGE}" --os-image "${OS_IMAGE}" \
+       --base-manifest /opt/runtime-manifests/vllm034-cu130.base.json \
+       --base-lock /opt/tritonserver/runtime-locks/vllm034-cu130.requirements.txt \
+       --base-inputs /opt/tritonserver/runtime-locks/vllm034-cu130.inputs.json \
+       --overlay-lock /opt/tritonserver/runtime-locks/unified-vllm034.requirements.txt \
+       --overlay-inputs /opt/tritonserver/runtime-locks/unified-vllm034.inputs.json \
+       --triton-image "${TRITON_IMAGE}" --os-image "${OS_IMAGE}" \
        --output /opt/tritonserver/unified/inputs.json
 RUN python3 /opt/tritonserver/tools/deepseek/deepseek-runtime-manifest.py create \
-       --inputs /opt/tritonserver/unified/inputs.json --manifest /opt/runtime-manifests/unified-vllm032.json \
-    && python3 -I /opt/tritonserver/unified/launch.py --exec /opt/envs/vllm032-cu129/bin/python3.12 \
+       --root /opt/envs/vllm034-cu130 --cuda /opt/cuda/13.0 --kernels /opt/runtime-artifacts/vllm034-cu130 \
+       --inputs /opt/tritonserver/unified/inputs.json --manifest /opt/runtime-manifests/unified-vllm034.json \
+    && python3 -I /opt/tritonserver/unified/launch.py --exec /opt/envs/vllm034-cu130/bin/python3.12 \
        -c 'import sys; sys.path.insert(0,"/opt/tritonserver"); import gateway.app; print("Unified gateway import passed")' \
-    && (/opt/tritonserver/bin/tritonserver --help >/tmp/triton-help.log 2>&1 || test "$?" -eq 1) \
+    && (python3 -I /opt/tritonserver/unified/launch.py --core --exec /opt/tritonserver/bin/tritonserver --help >/tmp/triton-help.log 2>&1 || test "$?" -eq 1) \
     && grep -q -- '--model-repository' /tmp/triton-help.log \
     && rm -rf /tmp/triton-runtime-cache /root/.cache/pip /tmp/triton-help.log
+RUN --mount=type=cache,id=triton-unified-vllm034-wheelhouse,target=/tmp/unified-wheelhouse,sharing=locked \
+    find /tmp/unified-wheelhouse -maxdepth 1 -type f -name '*.whl' -delete
 
 WORKDIR /opt/tritonserver
 EXPOSE 8000 8001 8002 8080

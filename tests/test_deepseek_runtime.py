@@ -28,6 +28,25 @@ def test_wrong_python_fails_before_runtime_import(monkeypatch):
         runtime.bootstrap('/nonexistent', '/nonexistent')
 
 
+@pytest.mark.parametrize(('prefix', 'cuda'), [
+    ('/opt/envs/vllm032-cu129', '/opt/cuda/12.9'),
+    ('/opt/envs/vllm034-cu130', '/opt/cuda/13.0'),
+])
+def test_backend_selects_cuda_from_pinned_interpreter_prefix(monkeypatch, prefix, cuda):
+    runtime = load_runtime()
+    monkeypatch.setattr(runtime.sys, 'prefix', prefix)
+    monkeypatch.setenv('CUDA_HOME', '/foreign/cuda')
+    monkeypatch.setenv('VIRTUAL_ENV', '/foreign/env')
+    assert runtime.current_runtime_roots() == (Path(prefix), Path(cuda))
+
+
+def test_runtime_rejects_an_unrecognized_interpreter_prefix(monkeypatch):
+    runtime = load_runtime()
+    monkeypatch.setattr(runtime.sys, 'prefix', '/foreign/env')
+    with pytest.raises(RuntimeError, match='Unsupported DeepSeek execution environment'):
+        runtime.current_runtime_roots()
+
+
 @pytest.fixture
 def runtime_process(tmp_path):
     if not PY312 or not Path(PY312).exists():
@@ -59,6 +78,23 @@ def test_missing_environment_is_rejected(runtime_process):
     result = runtime_process("os.environ['VIRTUAL_ENV']='/wrong-env'; runtime.bootstrap(root, cuda)")
     assert result.returncode != 0
     assert 'VIRTUAL_ENV' in result.stderr
+
+
+@pytest.mark.parametrize('prefix,accepted', [('owned', True), ('foreign', False)])
+def test_bootstrap_handles_stub_library_prefix_without_explicit_execution_env(runtime_process,
+                                                                            prefix, accepted):
+    result = runtime_process(f'''
+canonical = os.environ['LD_LIBRARY_PATH']
+prefix = os.path.join(root, 'lib') if {prefix!r} == 'owned' else '/foreign/lib'
+os.environ['LD_LIBRARY_PATH'] = prefix + os.pathsep + canonical
+runtime.bootstrap(root, cuda)
+assert os.environ['LD_LIBRARY_PATH'] == canonical
+''')
+    if accepted:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode != 0
+        assert 'pre-exec native launcher' in result.stderr
 
 
 def test_bootstrap_removes_base_paths_and_sets_child_interpreter(runtime_process):

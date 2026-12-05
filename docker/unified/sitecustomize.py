@@ -11,6 +11,7 @@ import sys
 
 python = os.environ.get('TRITON_RUNTIME_PYTHON')
 if python:
+    os.environ.pop('LD_PRELOAD', None)
     sys.executable = python
     multiprocessing.set_executable(python)
 

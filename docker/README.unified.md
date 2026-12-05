@@ -1,91 +1,58 @@
-# Runtime tracks and the unified vLLM 0.32 image
+# Runtime tracks and the Unified vLLM 0.34 image
 
 [Home](../README.md) / Runtime tracks
 
 **Language:** English | [Русский](README.unified.ru.md)
 
-`Dockerfile.triton-gateway` remains the default, maintained official/legacy
-track. `Dockerfile.triton-gateway-unified` is a separate, explicit choice for a
-shared Python 3.12 / vLLM 0.32 / CUDA 12.9 execution environment. Both recipes
-copy the current gateway and custom backend code from the checkout.
-
-The release image choices are Classic and Unified. Use Unified for DeepSeek.
-The additive DeepSeek recipe supplies the build input for Unified and remains
-available for rollback to a separate DeepSeek environment.
+The release images are Classic and Unified. Use Unified for DeepSeek.
+The additive DeepSeek recipe remains available for rollback to a separate
+DeepSeek environment.
 
 | Recipe | Runtime and role |
 | --- | --- |
 | `Dockerfile.triton-gateway` | Digest-pinned NVIDIA Triton `26.10-vllm-python-py3` with NVIDIA vLLM `0.31`, the default official track |
-| `Dockerfile.triton-gateway-deepseek` | Official track plus an independently locked vLLM `0.32` environment used by `vllm_deepseek`; also supplies the runtime artifact for the unified build |
-| `Dockerfile.triton-gateway-unified` | Ubuntu final stage with native Triton `26.10` components, one vLLM `0.32` environment, and a hash-pinned gateway overlay |
+| `Dockerfile.triton-gateway-deepseek` | Official track with an additional locked vLLM `0.32` / CUDA `12.9` environment for `vllm_deepseek` |
+| `Dockerfile.triton-gateway-unified` | Ubuntu 24.04 with the native Triton `26.10` / server `2.74.0` core and a shared CPython `3.12.15`, vLLM `0.34.0` and PyTorch `2.14.0+cu130` environment |
 
-The additive DeepSeek recipe remains available. Its default-model isolation and
-checkpoint admission rules are described in [the DeepSeek guide](README.deepseek.md).
-The unified image copies selected runtime artifacts from it rather than
-inheriting its final filesystem or the older heavyweight Python inference stack.
-The CUDA 12.9 engine toolkit does not replace the native Triton core's CUDA 13
-ABI or driver requirements.
+Unified assembles the native Triton components from the digest-pinned NVIDIA
+image. Its native core loads the release-matched CUDA 13.4 libraries. The Python
+environment uses published engine wheels and a CUDA 13.0.3 compiler and toolkit
+assembled from hash-pinned NVIDIA redistributables. See the
+[additive DeepSeek guide](README.deepseek.md) for the separate image.
 
 ## Build locally
 
-Build from the same gateway `0.8.0` checkout for all three steps. The optional
-environment and unified image target `linux/amd64`. Model weights are supplied
-separately.
+Run the Unified build from the repository root. It targets `linux/amd64`,
+downloads the pinned runtime inputs and accepts model weights at deployment.
 
-1. Build the default official/legacy image:
+```sh
+docker build --platform linux/amd64 --progress=plain \
+  -f Dockerfile.triton-gateway-unified \
+  -t triton-openai-gateway:unified-vllm034-local .
+```
 
-   ```sh
-   docker build --platform linux/amd64 \
-     -f Dockerfile.triton-gateway \
-     -t triton-openai-gateway:official-local .
-   ```
+The engine, toolkit and artifact provenance are recorded under
+`docker/runtime-locks/vllm034-cu130.*`. The gateway overlay uses
+`docker/runtime-locks/unified-vllm034.*`. It includes Triton Client `2.75.0`,
+with Protobuf `6.33.6` and ml-dtypes `0.5.4` pinned across the runtime.
 
-2. If a verified runtime artifact is unavailable, build the additive DeepSeek
-   image as a local input for Unified:
-
-   ```sh
-   docker build --platform linux/amd64 \
-     -f Dockerfile.triton-gateway-deepseek \
-     --build-arg GATEWAY_IMAGE=triton-openai-gateway:official-local \
-     -t triton-openai-gateway:deepseek-local .
-   ```
-
-3. Explicitly select the unified final image:
-
-   ```sh
-   docker build --platform linux/amd64 \
-     -f Dockerfile.triton-gateway-unified \
-     --build-arg RUNTIME_IMAGE=triton-openai-gateway:deepseek-local \
-     -t triton-openai-gateway:unified-vllm032-local .
-   ```
-
-`RUNTIME_IMAGE` defaults to `triton-openai-gateway:deepseek-local`. Supply the
-recorded image ID or immutable digest when reproducing an artifact. Keep the
-source checkout and runtime input records together; a mutable tag alone does
-not identify the runtime. Build verification failures block use of that artifact.
-
-The engine lock and provenance remain in `docker/runtime-locks/vllm032-cu129.*`.
-The gateway overlay has its own `docker/runtime-locks/unified-vllm032.*` files.
-Do not merge the official track's exact dependency pins into the new environment.
-The overlay retains its newer Pydantic and NumPy while reconciling
-`tritonclient==2.74.0` with `protobuf==6.33.6` and `ml-dtypes==0.5.4`.
+Record the checkout revision and input image digests with the build result.
+The final environment manifest is
+`/opt/runtime-manifests/unified-vllm034.json` in the image.
 
 ## Runtime selection and compatibility
 
-The unified image selects `/opt/envs/vllm032-cu129` for the gateway, watcher,
-stock `vllm`, included `vllm_multimodal`, and generic Python backend launch paths.
-Backend launchers select Python, native library paths, compiler paths, and caches
-before executing the release-matched native Python stub. The native stub remains
-a separate executable. Model backend names and the model repository layout stay
-the same; selecting the new environment does not rewrite model configurations.
+The gateway, watcher, and the `python`, `vllm`, `vllm_multimodal` and
+`vllm_deepseek` backends share `/opt/envs/vllm034-cu130`. Their launchers
+select the Python interpreter, CUDA compiler, native libraries and caches
+before starting the release-matched native Python stub or engine worker.
 
-Generic Python/vLLM launches do not apply DeepSeek-only checkpoint or task
-restrictions. Models selecting `vllm_deepseek` retain that backend's explicit
-checkpoint admission and generation-only task contract, including explicitly
-enabled checkpoint-native images. Gateway APIs, shared
-multimodal processing, pooling/rerank routes, and existing model configurations
-are compatibility targets; model support and engine arguments must still be
-checked against the new vLLM version.
+The backend names and model repository format stay the same. Review an explicit
+`EXECUTION_ENV_PATH` in a model config when switching images. In Unified, omit
+it to use the shared environment or point it to `/opt/envs/vllm034-cu130`. Models
+that select `vllm_deepseek` keep checkpoint admission and generation, with
+checkpoint-native image support configured per model. Validate engine arguments
+and model behavior against vLLM 0.34 before deployment.
 
 NVIDIA's optional manual Python frontends are available through the official
 track. The stock and custom backends in the unified image accept
@@ -113,8 +80,8 @@ docker run --rm --network none --runtime runc --user 1000:1000 \
   --shm-size=512m -e NVIDIA_VISIBLE_DEVICES=void \
   -e TRITON_RUNTIME_CACHE_ARCH=cpu \
   -v "$PWD/tests:/opt/tritonserver/tests:ro" \
-  --entrypoint /opt/envs/vllm032-cu129/bin/python3.12 \
-  triton-openai-gateway:unified-vllm032-local -I \
+  --entrypoint /opt/envs/vllm034-cu130/bin/python3.12 \
+  triton-openai-gateway:unified-vllm034-local -I \
   /opt/tritonserver/unified/launch.py --exec /bin/bash -ec \
   'python3 /opt/tritonserver/tests/runtime_unified_smoke.py &&
    python3 /opt/tritonserver/tests/runtime_vllm_smoke.py &&
@@ -139,6 +106,10 @@ cover the following:
   deployment, including streaming, cancellation, load/unload, and failure cleanup.
 - EngineCore and tensor-parallel workers, CUDA/NCCL libraries, FlashInfer kernels,
   model-specific kernels, and the actual JIT compiler/toolkit combination.
+- Thinking budgets with the deployed settings for speculative decoding and
+  long prompts. vLLM 0.34 uses Model Runner V2, changes KV cache allocation and
+  raises the default KV block size to 64. Review the profile's explicit memory
+  and batching settings against the [vLLM 0.34 release notes](https://github.com/vllm-project/vllm/releases/tag/v0.34.0).
 - DeepSeek checkpoint admission and startup when that backend is used.
 - Driver compatibility with both the retained native Triton core and the newer
   Python engine, plus writable runtime cache paths outside immutable artifacts.
@@ -146,7 +117,7 @@ cover the following:
 Record input image identities, verifier results, model/hardware coverage, and
 same-method image/filesystem size measurements with the candidate. Keep runtime
 environments read-only; do not install packages at startup or mount over
-`/opt/envs/vllm032-cu129`, `/opt/cuda/12.9`, or immutable artifact directories.
+`/opt/envs/vllm034-cu130`, `/opt/cuda/13.0`, or immutable artifact directories.
 
 Use the qualified image tag or digest in the existing Docker or Helm deployment
 configuration. The [quick start](../README.md#quick-start) and
@@ -192,10 +163,9 @@ runtime verifier plus gateway/client/media, backend, and target-GPU checks.
 Do not upgrade vLLM, Torch, Transformers, or other native runtime components
 individually inside the official image to imitate the unified environment.
 
-An official NVIDIA image containing vLLM `0.32` or later is a candidate for
-convergence. Its version number alone does not prove compatibility or switch
-the default. Compare the runtime matrix, Python/backend ABI, gateway dependencies,
-manual frontends, and required model features; repeat CPU/native and GPU
-qualification before explicitly changing the default or retiring an alternative.
+Before consolidating the tracks, compare the official image with the Unified
+runtime matrix, Python and backend ABI, gateway dependencies, manual frontends
+and model features. Repeat CPU, native and GPU qualification before switching
+the default or retiring an image.
 Updating pins, merging an update, and publishing an image are separate reviewed
 actions; neither track publishes or replaces the other automatically.

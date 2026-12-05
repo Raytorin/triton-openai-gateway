@@ -19,13 +19,14 @@ import time
 import uuid
 
 
-RUNTIME = Path('/opt/envs/vllm032-cu129')
+RUNTIME = Path('/opt/envs/vllm034-cu130')
+LAUNCHER = Path('/opt/tritonserver/unified/launch.py')
 STUB = Path('/opt/tritonserver/backends/python/triton_python_backend_stub.native')
 CORE_POLICY = Path('/opt/tritonserver/backends/vllm_deepseek/core-native-libraries.json')
 CORE_CUDART = Path('/usr/local/cuda-13.4/targets/x86_64-linux/lib/libcudart.so.13.4.92')
-VERSIONS = {'torch': '2.13.0+cu129', 'vllm': '0.32.0+cu129',
-            'transformers': '5.19.0', 'numpy': '2.3.5'}
-MODULE_VERSIONS = dict(VERSIONS, vllm='0.32.0')
+VERSIONS = {'torch': '2.14.0+cu130', 'vllm': '0.34.0',
+            'transformers': '5.22.2', 'numpy': '2.3.5'}
+MODULE_VERSIONS = VERSIONS
 CACHE_NAMES = {'VLLM_CACHE_ROOT': 'vllm', 'TORCH_HOME': 'torch',
                'TRITON_CACHE_DIR': 'triton', 'HF_MODULES_CACHE': 'hf-modules',
                'PYTHONPYCACHEPREFIX': 'python-pycache'}
@@ -61,6 +62,17 @@ def verify_core_abi(policy_path, executable):
         raise RuntimeError(f'Unverified native core ABI exception: {error}') from error
 
 
+def validate_core_runtime(maps):
+    libraries = set()
+    for line in maps.splitlines():
+        fields = line.split(maxsplit=5)
+        if len(fields) == 6 and Path(fields[5]).name.startswith('libcudart.so.'):
+            libraries.add(Path(fields[5]).resolve())
+    if libraries != {CORE_CUDART}:
+        raise RuntimeError(f'Unexpected native Triton CUDA runtime: {sorted(libraries)}')
+    return str(CORE_CUDART)
+
+
 def validate_loaded_runtime(report, root, label, *, core_policy=None, require_libpython=True):
     modules = report.get('modules', {})
     if set(modules) != set(VERSIONS):
@@ -81,7 +93,7 @@ def validate_loaded_runtime(report, root, label, *, core_policy=None, require_li
         raise RuntimeError(f'{label}: no loaded Torch native library evidence')
     for path in native:
         engine_library = Path(path).name.startswith(('libpython', 'libtorch', 'libc10'))
-        if inside(path, root) or (not engine_library and inside(path, '/opt/cuda/12.9')):
+        if inside(path, root) or (not engine_library and inside(path, '/opt/cuda/13.0')):
             continue
         if core_policy is not None and path == str(CORE_CUDART):
             if path in verify_core_abi(core_policy, report.get('executable')):
@@ -98,10 +110,11 @@ def validate_report(report, root, cache, model, nonce, *, core_policy=CORE_POLIC
     expected = {
         'model': model, 'echo': nonce, 'prefix': str(root), 'python': '3.12.15',
         'versions': VERSIONS, 'pb_utils_tensor_module': 'c_python_backend_utils',
-        'cuda_initialized': False, 'torch_cuda': '12.9', 'cache_arch': 'cpu',
+        'cuda_initialized': False, 'torch_cuda': '13.0', 'cache_arch': 'cpu',
         'cache_root': str(cache), 'pythonhome': str(root), 'virtual_env': str(root),
         'worker_method': 'spawn', 'downloads_disabled': '1', 'executable': str(STUB),
         'sys_executable': str(root / 'bin/python3.12'), 'module_versions': MODULE_VERSIONS,
+        'ld_preload': None,
     }
     for name, wanted in expected.items():
         if report.get(name) != wanted:
@@ -112,7 +125,7 @@ def validate_report(report, root, cache, model, nonce, *, core_policy=CORE_POLIC
     if len(argv) < 2 or argv[0] != str(STUB):
         raise RuntimeError(f'{model}: native stub argv was not preserved: {argv!r}')
     validate_loaded_runtime(report, root, model, core_policy=core_policy)
-    if inside(cache, root) or inside(cache, '/opt/cuda/12.9'):
+    if inside(cache, root) or inside(cache, '/opt/cuda/13.0'):
         raise RuntimeError(f'{model}: mutable cache is inside immutable runtime')
     for name, suffix in CACHE_NAMES.items():
         if report.get('caches', {}).get(name) != str(cache / 'cpu' / suffix):
@@ -122,7 +135,7 @@ def validate_report(report, root, cache, model, nonce, *, core_policy=CORE_POLIC
     child_expected = {key: expected[key] for key in (
         'prefix', 'python', 'versions', 'module_versions', 'cuda_initialized',
         'torch_cuda', 'cache_arch', 'cache_root', 'pythonhome', 'virtual_env',
-        'worker_method', 'downloads_disabled', 'sys_executable')}
+        'worker_method', 'downloads_disabled', 'sys_executable', 'ld_preload')}
     child_expected.update(executable=str(root / 'bin/python3.12'),
                           parent_pid=report['pid'], start_method='spawn', native_backend_module=False)
     for name, wanted in child_expected.items():
@@ -232,6 +245,7 @@ def runtime_report():
         'pythonhome': os.environ.get('PYTHONHOME'), 'virtual_env': os.environ.get('VIRTUAL_ENV'),
         'worker_method': os.environ.get('VLLM_WORKER_MULTIPROC_METHOD'),
         'downloads_disabled': os.environ.get('FLASHINFER_NO_DOWNLOAD'),
+        'ld_preload': os.environ.get('LD_PRELOAD'),
         'start_method': multiprocessing.get_start_method(allow_none=True),
         'native_backend_module': 'c_python_backend_utils' in sys.modules,
     }
@@ -370,7 +384,8 @@ def run_smoke(tritonserver, root, timeout, shutdown_timeout, *, model_load_threa
         with socket.socket() as reservation:
             reservation.bind(('127.0.0.1', 0))
             port = reservation.getsockname()[1]
-        command = [str(tritonserver), f'--model-repository={repository}',
+        command = [sys.executable, '-I', str(LAUNCHER), '--root', str(root), '--core', '--exec',
+                   str(tritonserver), f'--model-repository={repository}',
                    '--model-control-mode=explicit', '--allow-http=false', '--allow-metrics=false',
                    '--allow-grpc=true', '--grpc-address=127.0.0.1', f'--grpc-port={port}',
                    '--exit-on-error=true', '--strict-model-config=true', '--exit-timeout-secs=5',
@@ -398,6 +413,7 @@ def run_smoke(tritonserver, root, timeout, shutdown_timeout, *, model_load_threa
                 return check
 
             wait_for(readiness(client.is_server_ready), process, timeout, 'native server readiness')
+            result['native_core_libcudart'] = validate_core_runtime(Path(f'/proc/{process.pid}/maps').read_text())
             for name in names:
                 wait_for(readiness(client.is_model_ready, name), process, timeout, f'{name} readiness')
                 reports = []

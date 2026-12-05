@@ -67,6 +67,51 @@ def test_preexec_removes_foreign_python_native_compiler_and_package_settings(tmp
     assert env['VLLM_WORKER_MULTIPROC_METHOD'] == 'spawn'
 
 
+def test_triton_core_exec_does_not_inherit_inference_cuda_libraries(tmp_path):
+    result = subprocess.run([sys.executable, '-I', str(LAUNCHER), '--core',
+        '--root', str(tmp_path/'env'), '--cuda', str(tmp_path/'cuda'),
+        '--exec', sys.executable, '-c', 'import os; print(os.environ["LD_LIBRARY_PATH"])'],
+        env={**os.environ, 'LD_LIBRARY_PATH': '/inference/lib',
+             'TRITON_RUNTIME_CACHE_DIR': str(tmp_path/'cache')},
+        capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().split(os.pathsep) == [
+        '/opt/tritonserver/lib', '/usr/local/cuda-13.4/targets/x86_64-linux/lib',
+        '/usr/local/nvidia/lib', '/usr/local/nvidia/lib64']
+
+
+def test_entrypoint_hooks_keep_inference_paths_and_triton_exec_uses_native_paths(tmp_path):
+    nvidia = tmp_path/'nvidia.sh'
+    nvidia.write_text('printf "hook=%s\\n" "$LD_LIBRARY_PATH"\nexec "$@"\n')
+    triton = tmp_path/'tritonserver'
+    triton.write_text('#!/bin/bash\nprintf "server=%s\\n" "$LD_LIBRARY_PATH"\nprintf "arg=%s\\n" "$1"\n')
+    triton.chmod(0o755)
+    source = (TOOLS/'entrypoint.sh').read_text()
+    entrypoint = tmp_path/'entrypoint.sh'
+    entrypoint.write_text(source.replace('/opt/envs/vllm034-cu130/bin/python3.12', sys.executable)
+        .replace('/opt/tritonserver/unified/launch.py', str(LAUNCHER))
+        .replace('/opt/nvidia/nvidia_entrypoint.sh', str(nvidia))
+        .replace('/opt/tritonserver/bin/tritonserver', str(triton)))
+    probe = subprocess.run(['/bin/bash', str(entrypoint), 'tritonserver', '--model-repository=/a path'],
+        env={**os.environ, 'TRITON_RUNTIME_CACHE_DIR': str(tmp_path/'cache')},
+        capture_output=True, text=True, timeout=10)
+    assert probe.returncode == 0, probe.stderr
+    hook, server, argument = probe.stdout.splitlines()
+    assert hook.startswith('hook=/opt/envs/vllm034-cu130/lib:/opt/cuda/13.0/lib64:')
+    assert server.startswith('server=/opt/tritonserver/lib:/usr/local/cuda-13.4/')
+    assert '/opt/cuda/13.0' not in server
+    assert argument == 'arg=--model-repository=/a path'
+
+
+def test_embedded_python_clears_native_stub_preload_before_spawning(monkeypatch):
+    spec = importlib.util.spec_from_file_location('unified_sitecustomize', TOOLS/'sitecustomize.py')
+    sitecustomize = importlib.util.module_from_spec(spec)
+    monkeypatch.setenv('TRITON_RUNTIME_PYTHON', sys.executable)
+    monkeypatch.setenv('LD_PRELOAD', '/retained/libcudart.so.13.4.92')
+    spec.loader.exec_module(sitecustomize)
+    assert 'LD_PRELOAD' not in os.environ
+
+
 def test_literal_ffmpeg_selects_safe_donor_over_system_and_inherited_tools(tmp_path, monkeypatch):
     spec = importlib.util.spec_from_file_location(
         'unified_launcher_ffmpeg_test', LAUNCHER)
@@ -270,9 +315,18 @@ def installed_tree(tmp_path, native_probe):
     shutil.copy2(native_probe, tree/'backends/python'/STUB)
     (tree/'backends/python'/UTILS).write_text('# stock utility fixture\nVALUE = "base"\n')
     original = (tree/'backends/python'/STUB).read_bytes()
+    source = tree/'fixture.c'
+    source.write_text('int fixture(void) { return 0; }')
+    library = tree/'libcudart.so.13.4.92'
+    compiled = subprocess.run([shutil.which('cc'), '-shared', '-fPIC', '-Wl,-soname,libcudart.so.13',
+                               '-o', str(library), str(source)], capture_output=True, text=True, timeout=10)
+    assert compiled.returncode == 0, compiled.stderr
     policy = tree/'backends/vllm_deepseek/core-native-libraries.json'
     policy.write_text(json.dumps({'stub': {'path': str(tree/'backends/python'/STUB),
-        'sha256': hashlib.sha256(original).hexdigest()}, 'libraries': [{'fixture': 'retained'}]}))
+        'sha256': hashlib.sha256(original).hexdigest()}, 'libraries': [{
+            'path': str(library), 'soname': 'libcudart.so.13',
+            'sha256': hashlib.sha256(library.read_bytes()).hexdigest(),
+        }]}))
     return tree, original, policy
 
 
@@ -283,6 +337,7 @@ def install(tree):
 
 def test_installer_preserves_native_elf_and_each_backend_forwards_stock_argv(installed_tree):
     tree, original, policy = installed_tree
+    libraries = json.loads(policy.read_text())['libraries']
     result = install(tree)
     assert result.returncode == 0, result.stderr
     native = tree/'backends/python'/f'{STUB}.native'
@@ -290,7 +345,7 @@ def test_installer_preserves_native_elf_and_each_backend_forwards_stock_argv(ins
     assert native.read_bytes() == original
     updated = json.loads(policy.read_text())
     assert updated['stub'] == {'path': str(native), 'sha256': hashlib.sha256(original).hexdigest()}
-    assert updated['libraries'] == [{'fixture': 'retained'}]
+    assert updated['libraries'] == libraries
     arguments = ['model.py', 'shared-memory', '12', '34', '56', 'a path with spaces']
     for name in BACKENDS:
         wrapper = tree/'backends'/name/STUB
@@ -301,6 +356,23 @@ def test_installer_preserves_native_elf_and_each_backend_forwards_stock_argv(ins
             capture_output=True, text=True, timeout=5)
         assert probe.returncode == 0, probe.stderr
         assert probe.stdout == ' '.join(arguments) + '\n'
+
+
+def test_stub_preloads_only_hash_pinned_native_cuda_library(installed_tree):
+    tree, _, policy = installed_tree
+    assert install(tree).returncode == 0
+    library = Path(json.loads(policy.read_text())['libraries'][0]['path'])
+    wrapper = tree/'backends/python'/STUB
+    command = [sys.executable, '-I', str(wrapper), '--environment']
+    environment = {**os.environ, 'TRITON_RUNTIME_CACHE_DIR': str(tree/'cache'), 'LD_PRELOAD': ''}
+    probe = subprocess.run(command, env=environment, capture_output=True, timeout=5)
+    assert probe.returncode == 0, probe.stderr
+    assert f'LD_PRELOAD={library}'.encode() in probe.stdout.split(b'\x00')
+    assert b'cannot be preloaded' not in probe.stderr
+    library.write_bytes(b'modified file with the same name')
+    probe = subprocess.run(command, env=environment, capture_output=True, timeout=5)
+    assert probe.returncode != 0
+    assert b'does not match pinned ABI policy' in probe.stderr
 
 
 def test_reinstall_keeps_native_bytes_and_policy_pinning(installed_tree):
@@ -417,11 +489,11 @@ def test_stub_selects_embedded_python_home_and_compensates_stock_library_pop(ins
         capture_output=True, timeout=5)
     assert probe.returncode == 0, probe.stderr
     env = dict(item.split('=', 1) for item in probe.stdout.decode().split('\0') if item)
-    assert env['PYTHONHOME'] == '/opt/envs/vllm032-cu129'
+    assert env['PYTHONHOME'] == '/opt/envs/vllm034-cu130'
     assert env['PYTHONPATH'] == str(tree/'unified')
-    assert env['TRITON_RUNTIME_PYTHON'] == '/opt/envs/vllm032-cu129/bin/python3.12'
+    assert env['TRITON_RUNTIME_PYTHON'] == '/opt/envs/vllm034-cu130/bin/python3.12'
     paths = env['LD_LIBRARY_PATH'].split(os.pathsep)
-    assert paths[:2] == ['/opt/envs/vllm032-cu129/lib'] * 2
+    assert paths[:2] == ['/opt/envs/vllm034-cu130/lib'] * 2
     assert env['DEEPSEEK_PREEXEC_NATIVE_PATH'] == hashlib.sha256(
         os.pathsep.join(paths[1:]).encode()).hexdigest()
 

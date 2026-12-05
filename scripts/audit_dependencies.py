@@ -28,15 +28,14 @@ def runtime_exception_args(requirements: str, today: date) -> list[str]:
 
 def main() -> int:
     today = datetime.now(timezone.utc).date()
+    locked_overlay_args = ("--disable-pip", "--require-hashes")
     for relative_path, resolution_args in (
         ("requirements-test.txt", ()),
         ("docker/triton-chat-gateway-requirements.txt", ()),
-        # The overlay is already resolved against the manifested engine.
-        # Audit these exact additions; inherited engine packages are separate.
-        (
-            "docker/runtime-locks/unified-vllm032.requirements.txt",
-            ("--disable-pip", "--no-deps"),
-        ),
+        # The overlays have already been resolved against their engines.
+        # Audit the exact additions without installing the model runtime.
+        ("docker/runtime-locks/unified-vllm032.requirements.txt", locked_overlay_args),
+        ("docker/runtime-locks/unified-vllm034.requirements.txt", locked_overlay_args),
         ("requirements-client.txt", ()),
     ):
         path = ROOT / relative_path

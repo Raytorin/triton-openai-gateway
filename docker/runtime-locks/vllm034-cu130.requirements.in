@@ -1,0 +1,33 @@
+# CPython 3.12 / linux-amd64. The CUDA artifacts use the official PyTorch cu130 and FlashInfer indices.
+# The lock records one compatible wheel per distribution and is the input for image installation.
+vllm==0.34.0
+torch==2.14.0+cu130
+torchaudio==2.11.0+cu130
+torchvision==0.29.0+cu130
+torchcodec==1.0.0+cu130
+flashinfer-python==0.7.3
+compressed-tensors==0.17.0
+xgrammar==0.2.8
+
+# Keep optional providers and their JIT compiler on the same CUDA minor as PyTorch.
+cuda-bindings==13.0.3
+cuda-python==13.0.3
+cuda-toolkit[cccl,nvcc]==13.0.3.0
+nvidia-nvjitlink==13.0.88
+flashinfer-cubin==0.7.3
+flashinfer-jit-cache==0.7.3+cu130
+
+# Retain the NumPy ABI for the hash-verified Decord metadata repair.
+numpy==2.3.5
+decord==0.6.0
+av
+
+# Shared runtime and gateway compatibility requirements.
+ml-dtypes==0.5.4
+openai==3.65.0
+pip
+protobuf==6.33.6
+pymupdf==2.2
+pymupdf-layout==2.2
+pymupdf4llm==2.2
+python-multipart==0.0.32

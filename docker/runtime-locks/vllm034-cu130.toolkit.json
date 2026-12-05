@@ -1,0 +1,42 @@
+{
+  "release": "13.0.3",
+  "source": "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.0.3.json",
+  "components": {
+    "cuda_cccl": {
+      "version": "13.0.85",
+      "sha256": "ed845eae8c1767706b6ee91e40c608a03f6f633551a849b63f7346d32d73ee60"
+    },
+    "cuda_crt": {
+      "version": "13.0.88",
+      "sha256": "5a3279a049ffc1cdb951c44cb95206acfdde9e9ae5e87825fc18d7e4a6878bb0"
+    },
+    "cuda_cudart": {
+      "version": "13.0.96",
+      "sha256": "25b8071951baba827be1580b841d363464f6ee6c39f48d33a81646f90cc95ed1"
+    },
+    "cuda_cuobjdump": {
+      "version": "13.0.85",
+      "sha256": "bd624dcb2089842add8f293efab1d21aa076c98b36d8dcb64347fe08fb03315d"
+    },
+    "cuda_cupti": {
+      "version": "13.0.85",
+      "sha256": "92fb7e0430521517174c4c171173b888aaa8d78d8762e59752dea2ed14a0ad7d"
+    },
+    "cuda_nvcc": {
+      "version": "13.0.88",
+      "sha256": "48e35be3cfbf4b4fbc16828eaec8a7048ee789403049dc409f7b643d6259cf7a"
+    },
+    "cuda_nvdisasm": {
+      "version": "13.0.85",
+      "sha256": "0541e0230f724a43d67288ef882c63351d0c302bf567591b7620d40f93c2c93c"
+    },
+    "cuda_nvrtc": {
+      "version": "13.0.88",
+      "sha256": "00038aac08e1dba6f1933237dbfb217ac6452ae24fab970edcac808f103ca64b"
+    },
+    "libnvvm": {
+      "version": "13.0.88",
+      "sha256": "17ef1665b63670887eeba7d908da5669fa8c66bb73b5b4c1367f49929c086353"
+    }
+  }
+}

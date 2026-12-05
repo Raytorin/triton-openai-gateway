@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+# CPython 3.12 / Linux amd64 gateway overlay for vllm034-cu130.
+# Verify the merged pins and dependency graph after installing into the base.
+
+accelerate==1.14.0
+deepseek-recipe==0.2.0
+ml-dtypes==0.5.4
+protobuf==6.33.6
+python-rapidjson==1.26
+qwen-vl-utils[decord]==0.0.14
+soundfile==0.14.0
+soxr==1.2.0
+tritonclient[grpc]==2.75.0
