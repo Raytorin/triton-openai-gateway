@@ -11,6 +11,7 @@ import pytest
 
 from gateway import triton_client
 from gateway.app import app
+from gateway.generation_timeouts import GenerationTimeout
 from gateway.generation_types import GenerationEvent, GenerationStream, generation_stream
 from gateway.schemas import ChatCompletionRequest
 
@@ -18,6 +19,10 @@ from gateway.schemas import ChatCompletionRequest
 CHAT = "/v1/chat/completions"
 RESPONSES = "/v1/responses"
 DIAGNOSTIC = "backend-only diagnostic from synthetic test"
+TIMEOUT_ERROR = {
+    "message": "Generation timed out", "type": "server_error",
+    "param": None, "code": "generation_timeout",
+}
 
 
 def post_stream(monkeypatch, route, stream):
@@ -35,6 +40,62 @@ def post_stream(monkeypatch, route, stream):
 def events(response):
     return [json.loads(line[6:]) for line in response.text.splitlines()
             if line.startswith("data: ") and line != "data: [DONE]"]
+
+
+@pytest.mark.parametrize("route", [CHAT, RESPONSES])
+@pytest.mark.parametrize("after_delta", [False, True])
+def test_generation_timeout_preserves_stream_error_contract(monkeypatch, route, after_delta):
+    async def backend():
+        yield GenerationEvent("fixture-id", 1, "fixture", {"role": "assistant"})
+        if after_delta:
+            yield GenerationEvent("fixture-id", 1, "fixture", {"content": "Partial answer"})
+        raise GenerationTimeout("generation_idle_timeout" if after_delta else "first_token_timeout")
+
+    stream = GenerationStream(backend(), {})
+    stream.lease = AsyncMock()
+    response = post_stream(monkeypatch, route, stream)
+
+    if route == CHAT:
+        assert response.status_code == 200
+        parsed = events(response)
+        assert parsed[-1] == {"error": TIMEOUT_ERROR}
+        assert all(chunk["choices"][0]["finish_reason"] is None for chunk in parsed[:-1])
+        assert [chunk["choices"][0]["delta"] for chunk in parsed[1:-1]] == (
+            [{"content": "Partial answer"}] if after_delta else []
+        )
+        assert response.text.count("data: [DONE]") == 1
+    elif after_delta:
+        assert response.status_code == 200
+        parsed = events(response)
+        assert [event["type"] for event in parsed[-2:]] == ["error", "response.failed"]
+        assert parsed[-2]["code"] == TIMEOUT_ERROR["code"]
+        terminal = parsed[-1]["response"]
+        assert terminal["error"] == {**TIMEOUT_ERROR, "code": "server_error"}
+        assert terminal["usage"] is None
+        assert terminal["output"][0]["status"] == "incomplete"
+        assert terminal["output"][0]["content"][0]["text"] == "Partial answer"
+    else:
+        assert response.status_code == 504
+        assert response.json() == {"error": TIMEOUT_ERROR}
+    assert stream.closed
+    stream.lease.release.assert_awaited_once()
+
+
+@pytest.mark.parametrize("route", [CHAT, RESPONSES])
+def test_nonstreaming_generation_timeout_is_an_openai_error(monkeypatch, route):
+    generate = AsyncMock(side_effect=GenerationTimeout("request_timeout"))
+    monkeypatch.setattr("gateway.app.generate", generate)
+    monkeypatch.setattr("gateway.responses.generation.generate", generate)
+    body = {"model": "fixture"}
+    if route == CHAT:
+        body["messages"] = [{"role": "user", "content": "Hello"}]
+    else:
+        body["input"] = "Hello"
+
+    response = TestClient(app).post(route, json=body)
+
+    assert response.status_code == 504
+    assert response.json() == {"error": TIMEOUT_ERROR}
 
 
 @pytest.mark.parametrize("route", [CHAT, RESPONSES])

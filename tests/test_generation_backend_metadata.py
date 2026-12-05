@@ -12,6 +12,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+import threading
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
@@ -32,8 +33,17 @@ class Tensor:
 
 
 class InferenceResponse:
-    def __init__(self, *, output_tensors):
+    def __init__(self, *, output_tensors=(), error=None):
         self.outputs = {tensor.name: tensor.as_numpy() for tensor in output_tensors}
+        self.error = error
+
+
+class TritonError:
+    UNAVAILABLE = 1
+
+    def __init__(self, message, code=None):
+        self.message = message
+        self.code = code
 
 
 class TritonRequest:
@@ -86,6 +96,7 @@ def backend(monkeypatch):
         "triton_python_backend_utils": _module(
             "triton_python_backend_utils", Tensor=Tensor, InferenceResponse=InferenceResponse,
             get_input_tensor_by_name=lambda request, name: request.inputs.get(name),
+            TritonError=TritonError, TRITONSERVER_RESPONSE_COMPLETE_FINAL=1,
         ),
         "vllm.inputs": _module("vllm.inputs", TokensPrompt=object),
         "vllm.lora.request": _module("vllm.lora.request", LoRARequest=object),
@@ -156,6 +167,30 @@ def metadata(response):
     assert tensor is not None, "opted-in generation_metadata must reach the Triton response"
     assert tensor.shape == (1,)
     return json.loads(tensor[0])
+
+
+@pytest.mark.parametrize("count", [0, 1])
+def test_metadata_uses_the_engine_cache_count_including_zero(backend, count):
+    request = generation_request(backend)
+    snapshot = engine_output(completion("x", [10]))
+    snapshot.num_cached_tokens = count
+    assert metadata(request.create_response(snapshot, {}, False))["cached_tokens"] == count
+
+
+def test_nonstreaming_terminal_response_retains_earlier_cache_facts(backend):
+    first = engine_output(completion("x", [10]))
+    first.num_cached_tokens = 1
+    terminal = engine_output(completion("xy", [10, 11], finish_reason="stop"),
+                             finished=True, prompt_ids=None)
+    request = generation_request(backend, snapshots=[first, terminal])
+
+    async def collect():
+        return [snapshot async for snapshot in request.execute()]
+
+    responses = asyncio.run(collect())
+    facts = metadata(request.create_response(responses[-1], {}, False))
+    assert facts["prompt_tokens"] == 2
+    assert facts["cached_tokens"] == 1
 
 
 def test_metadata_is_cumulative_while_legacy_counts_and_terminal_text_stay_delta(backend):
@@ -329,3 +364,182 @@ def test_native_preparation_failure_never_calls_generate(backend):
         return [snapshot async for snapshot in request.execute()]
     with pytest.raises(RuntimeError, match='native processor failed'):
         asyncio.run(collect())
+
+
+def backend_with_engine(backend, *, errored=False, health_check=False):
+    model = backend.model.TritonPythonModel()
+    model.args = {"model_name": "fixture-model"}
+    model.model_config = {"name": "fixture-model"}
+    model.logger = Logger()
+    model._enable_health_check = health_check
+    model._engine_health_lock = threading.Lock()
+    model._is_healthy = True
+    model._llm_engine = SimpleNamespace(errored=errored)
+    model._llm_engine_shutdown_event = threading.Event()
+    model._event_thread = threading.current_thread()
+    model._event_loop = SimpleNamespace(is_running=lambda: True, is_closed=lambda: False)
+    return model
+
+
+def test_model_readiness_tracks_local_engine_lifecycle(backend):
+    assert backend.model.TritonPythonModel().is_ready() is False
+    model = backend_with_engine(backend)
+    assert model.is_ready() is True
+    model._llm_engine.errored = True
+    assert model.is_ready() is False
+    model = backend_with_engine(backend)
+    model._llm_engine_shutdown_event.set()
+    assert model.is_ready() is False
+
+
+@pytest.mark.parametrize("health_check", [False, True])
+def test_execute_rejects_a_dead_engine_and_respects_legacy_unload(backend, monkeypatch, health_check):
+    model = backend_with_engine(backend, errored=True, health_check=health_check)
+    unloaded = []
+    monkeypatch.setattr(backend.model.pb_utils, "unload_model", unloaded.append, raising=False)
+
+    def unexpected_request(_request):
+        pytest.fail("a dead engine must be rejected before request dispatch")
+
+    monkeypatch.setattr(model, "_verify_loras", unexpected_request)
+    for _ in range(2):
+        sent = []
+
+        def send(response, flags):
+            sent.append((response, flags))
+
+        request = TritonRequest()
+        request.get_response_sender = lambda: SimpleNamespace(send=send)
+        assert model.execute([request]) is None
+        (response, flags), = sent
+        assert response.error.code == TritonError.UNAVAILABLE
+        assert flags == backend.model.pb_utils.TRITONSERVER_RESPONSE_COMPLETE_FINAL
+    assert unloaded == (["fixture-model"] if health_check else [])
+
+
+def test_stream_progress_excludes_idle_time_between_waits():
+    from backends.vllm_multimodal.utils.engine_health import StreamProgress
+
+    progress = StreamProgress(60)
+    assert progress.check_stall(100) is None
+    progress.started_waiting(100)
+    assert progress.waiting == 1
+    assert progress.check_stall(159) is None
+    progress.ended_waiting()
+    assert progress.waiting == 0
+    assert progress.check_stall(200) is None
+    progress.started_waiting(200)
+    assert progress.check_stall(259) is None
+    assert progress.check_stall(260) == 60
+
+
+def test_stream_progress_warns_once_until_output_resumes():
+    from backends.vllm_multimodal.utils.engine_health import StreamProgress
+
+    progress = StreamProgress(60)
+    progress.observed_output(10)
+    progress.started_waiting(10)
+    progress.started_waiting(20)
+    assert progress.waiting == 2
+    assert progress.check_stall(69) is None
+    assert progress.check_stall(70) == 60
+    progress.ended_waiting()
+    assert progress.waiting == 1
+    assert progress.check_stall(75) is None
+    progress.observed_output(80)
+    assert progress.check_stall(139) is None
+    assert progress.check_stall(140) == 60
+    progress.ended_waiting()
+    assert progress.check_stall(500) is None
+    progress.started_waiting(600)
+    assert progress.check_stall(600) is None
+
+
+def test_stream_progress_threshold_zero_disables_warnings():
+    from backends.vllm_multimodal.utils.engine_health import StreamProgress
+
+    progress = StreamProgress(0)
+    progress.observed_output(0)
+    progress.started_waiting(0)
+    assert progress.check_stall(1000) is None
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_infer_warns_only_while_waiting_for_another_engine_output(backend, monkeypatch, cancelled):
+    model = backend_with_engine(backend)
+    model._stream_progress = backend.model.StreamProgress(60)
+    model._stream_stall_timer = None
+    model._ongoing_request_count = 0
+    model._request_token_metrics = None
+    model.supported_tasks = {"generate"}
+    model.enable_lora = False
+    model.output_dtype = np.object_
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(backend.model, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(backend.model, "RequestTokenAccumulator", lambda: SimpleNamespace(
+        observe=lambda _output: None, prompt_tokens=0, generation_tokens=0,
+    ))
+    response_flags = []
+
+    def stall_events():
+        return [event for event in model.logger.events if event["event"] == "backend.stream_stalled"]
+
+    def check_stall():
+        if model._stream_stall_timer is not None:
+            model._stream_stall_timer.cancel()
+        model._check_stream_stall()
+
+    async def enqueue_response(item):
+        response_flags.append(item[-1])
+        clock.now += 120
+        assert model._stream_progress.waiting == 0
+        check_stall()
+
+    async def generate(*args, **kwargs):
+        clock.now = 120
+        assert model._stream_progress.waiting == 0
+        assert model._stream_stall_timer is None
+        check_stall()
+        assert not stall_events()
+        yield engine_output(completion("A", [10]))
+
+        assert response_flags == [0]
+        assert model._stream_progress.waiting == 1
+        assert model._stream_stall_timer is not None
+        assert not stall_events()
+        clock.now += 60
+        check_stall()
+        check_stall()
+        (event,) = stall_events()
+        assert event["level"] == "WARNING"
+        assert event["model"] == "fixture-model"
+        assert event["waiting_streams"] == 1
+        assert event["seconds_without_output"] == 60
+        assert model.is_ready() is True
+        if cancelled:
+            raise asyncio.CancelledError
+        yield engine_output(completion("AB", [10, 11], finish_reason="stop"), finished=True)
+
+    model._llm_engine.generate = generate
+    monkeypatch.setattr(model, "_enqueue_response", enqueue_response)
+    request = TritonRequest(text_input=b"PRIVATE PROMPT", stream=True, exclude_input_in_output=True)
+    direct_responses = []
+    request.get_response_sender = lambda: SimpleNamespace(
+        send=lambda response, flags: direct_responses.append((response, flags)),
+    )
+
+    async def run_inference():
+        if cancelled:
+            with pytest.raises(asyncio.CancelledError):
+                await model._infer(request)
+        else:
+            await model._infer(request)
+        assert model._stream_progress.waiting == 0
+        check_stall()
+        assert model._stream_stall_timer is None
+
+    asyncio.run(run_inference())
+    final = backend.model.pb_utils.TRITONSERVER_RESPONSE_COMPLETE_FINAL
+    assert response_flags == ([0] if cancelled else [0, final])
+    assert not direct_responses
+    assert len(stall_events()) == 1

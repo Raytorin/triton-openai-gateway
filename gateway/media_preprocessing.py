@@ -10,18 +10,21 @@ import json
 import math
 import os
 import socket
-import threading
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from .asr import (
+    AUDIO_SAMPLE_RATE, AudioDurationError, AudioInputError, asr_model_lock, decode_audio, get_asr_pipeline,
+)
+from .cpu_work import checkpoint
 from .settings import logger
 
-
-_asr_pipelines: dict[tuple[str, str], Any] = {}
-_asr_lock = threading.Lock()
+if TYPE_CHECKING:
+    import numpy as np
 
 
 DEFAULT_MAX_REMOTE_MEDIA_BYTES = 200 * 1024 * 1024
@@ -31,6 +34,7 @@ DEFAULT_MAX_PIXELS = 262144
 DEFAULT_VIDEO_FPS = 1.0
 DEFAULT_VIDEO_MAX_FRAMES = 32
 DEFAULT_VIDEO_CHUNK_FRAMES = 4
+DEFAULT_AUDIO_MAX_SECONDS = 600
 DEFAULT_TEXT_CHUNK_CHARS = 6000
 DEFAULT_SUMMARY_MAX_TOKENS = 256
 DEFAULT_REDUCE_GROUP_SIZE = 5
@@ -89,6 +93,7 @@ class VllmMediaSettings:
     allow_private_remote_urls: bool
     audio_asr_model: str
     audio_asr_device: str
+    audio_max_seconds: int
     audio_chunk_length_seconds: float
     audio_stride_length_seconds: float
     temp_dir: Path | None
@@ -136,6 +141,9 @@ def load_vllm_media_settings(model_path: Path) -> VllmMediaSettings:
         image_limit,
     )
     temp_dir_value = os.environ.get("TRITON_MEDIA_DIR", "").strip()
+    native_audio_limit = _positive_int(
+        os.environ.get("VLLM_MULTIMODAL_MAX_AUDIO_SECONDS"), DEFAULT_AUDIO_MAX_SECONDS,
+    )
 
     return VllmMediaSettings(
         max_model_len=_positive_int(model_json.get("max_model_len"), 8192),
@@ -322,6 +330,10 @@ def load_vllm_media_settings(model_path: Path) -> VllmMediaSettings:
                 configured.get("audio_asr_device", "-1"),
             )
         ).strip(),
+        audio_max_seconds=min(
+            native_audio_limit,
+            _configured_int(configured, "audio_max_seconds", "VLLM_MEDIA_AUDIO_MAX_SECONDS", native_audio_limit),
+        ),
         audio_chunk_length_seconds=_configured_float(
             configured,
             "audio_chunk_length_seconds",
@@ -502,24 +514,62 @@ def _image_payload_to_item(
     )
 
 
-def _transcribe_audio(audio_path: Path, settings: VllmMediaSettings) -> str:
+def _decode_audio_attachments(
+    payloads: Iterable[Any], work_dir: Path, settings: VllmMediaSettings,
+) -> list[np.ndarray]:
     if not settings.audio_asr_model:
         raise VllmMediaProcessingError(
             "Audio input for a vLLM backend requires VLLM_MEDIA_AUDIO_ASR_MODEL "
             "to point to a local ASR model"
         )
+    remaining = settings.audio_max_seconds * AUDIO_SAMPLE_RATE
+    decoded = []
+    try:
+        for index, payload in enumerate(payloads, start=1):
+            checkpoint()
+            if remaining == 0:
+                raise AudioDurationError
+            path = _materialize_payload(payload, "audio", work_dir, index, settings)
+            with path.open("rb") as audio_file:
+                samples = decode_audio(audio_file, max_samples=remaining)
+            remaining -= samples.size
+            decoded.append(samples)
+    except AudioDurationError as exc:
+        raise VllmMediaProcessingError(
+            f"Total audio duration exceeds the configured maximum of {settings.audio_max_seconds} seconds",
+            status_code=413,
+        ) from exc
+    except AudioInputError as exc:
+        raise VllmMediaProcessingError(str(exc)) from exc
+    return decoded
 
-    pipeline = _get_asr_pipeline(settings)
+
+def _checkpoint_asr_generation(_input_ids, _scores, **_kwargs) -> bool:
+    checkpoint()
+    return False
+
+
+def _transcribe_audio(audio: np.ndarray, settings: VllmMediaSettings) -> str:
     kwargs = {
         "chunk_length_s": settings.audio_chunk_length_seconds,
         "stride_length_s": settings.audio_stride_length_seconds,
     }
-    try:
-        result = pipeline(str(audio_path), **kwargs)
-    except TypeError:
-        result = pipeline(str(audio_path))
-    except Exception as exc:
-        raise VllmMediaProcessingError(f"ASR processing failed: {exc}") from exc
+    audio_input = {"raw": audio, "sampling_rate": AUDIO_SAMPLE_RATE}
+    with asr_model_lock(settings.audio_asr_model, settings.audio_asr_device):
+        try:
+            pipeline = _get_asr_pipeline(settings)
+            if getattr(pipeline, "type", None) == "seq2seq_whisper":
+                kwargs["generate_kwargs"] = {"stopping_criteria": [_checkpoint_asr_generation]}
+                result = pipeline(audio_input, **kwargs)
+            else:
+                try:
+                    result = pipeline(audio_input.copy(), **kwargs)
+                except TypeError:
+                    checkpoint()
+                    result = pipeline(audio_input)
+        except Exception as exc:
+            raise VllmMediaProcessingError("The ASR model could not transcribe the audio attachment", 502) from exc
+    checkpoint()
 
     text = result.get("text") if isinstance(result, dict) else result
     if not isinstance(text, str) or not text.strip():
@@ -528,30 +578,7 @@ def _transcribe_audio(audio_path: Path, settings: VllmMediaSettings) -> str:
 
 
 def _get_asr_pipeline(settings: VllmMediaSettings):
-    key = (settings.audio_asr_model, settings.audio_asr_device)
-    with _asr_lock:
-        cached = _asr_pipelines.get(key)
-        if cached is not None:
-            return cached
-
-        from transformers import pipeline
-
-        try:
-            device: int | str = int(settings.audio_asr_device)
-        except ValueError:
-            device = settings.audio_asr_device
-        logger.info(
-            "Loading gateway ASR model '%s' on device '%s'",
-            settings.audio_asr_model,
-            device,
-        )
-        asr = pipeline(
-            "automatic-speech-recognition",
-            model=settings.audio_asr_model,
-            device=device,
-        )
-        _asr_pipelines[key] = asr
-        return asr
+    return get_asr_pipeline(settings.audio_asr_model, settings.audio_asr_device)
 
 
 def _materialize_payload(
@@ -591,6 +618,7 @@ def _download_remote_media(
     _validate_remote_url(url, settings.allow_private_remote_urls)
     request = Request(url, headers={"User-Agent": "triton-openai-gateway/0.1"})
     downloaded = 0
+    partial_file = False
     try:
         opener = build_opener(
             _ValidatedRedirectHandler(settings.allow_private_remote_urls)
@@ -599,6 +627,7 @@ def _download_remote_media(
             opener.open(request, timeout=settings.remote_media_timeout) as response,
             path.open("wb") as output,
         ):
+            partial_file = True
             content_length = response.headers.get("Content-Length")
             if content_length and int(content_length) > settings.max_remote_media_bytes:
                 raise VllmMediaProcessingError(
@@ -606,6 +635,7 @@ def _download_remote_media(
                     status_code=413,
                 )
             while True:
+                checkpoint()
                 chunk = response.read(1024 * 1024)
                 if not chunk:
                     break
@@ -616,10 +646,17 @@ def _download_remote_media(
                         status_code=413,
                     )
                 output.write(chunk)
+        partial_file = False
     except VllmMediaProcessingError:
         raise
     except Exception as exc:
         raise VllmMediaProcessingError(f"Cannot download remote media: {exc}") from exc
+    finally:
+        if partial_file:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Could not remove an incomplete remote media download")
 
 
 class _ValidatedRedirectHandler(HTTPRedirectHandler):

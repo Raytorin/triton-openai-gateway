@@ -62,7 +62,7 @@ def validate_media(policy, media, *, check_image_limit=True):
 
 
 def canonicalize_conversation(conversation):
-    """Match the pinned template's stable sorting of tool-result block slots.
+    """Match the DeepSeek template's stable sorting of tool-result block slots.
 
     Consecutive user/tool messages form one template group. User image slots
     stay in place while tool-result slots follow the preceding assistant calls.

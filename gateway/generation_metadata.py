@@ -52,6 +52,7 @@ class GenerationMetadata:
     completion_tokens: int | None = None
     first_token_id: int | None = None
     last_token_id: int | None = None
+    cached_tokens: int | None = None
 
 
 class GenerationOutput(str):
@@ -103,6 +104,9 @@ def decode_generation_metadata(payload: Any) -> GenerationMetadata:
         _invalid()
     vision_usage = _vision_usage(data.get("vision_usage"))
     prompt_tokens = _count(data.get("prompt_tokens"))
+    cached_tokens = _count(data.get("cached_tokens"))
+    if cached_tokens is not None and prompt_tokens is not None and cached_tokens > prompt_tokens:
+        _invalid()
     if (vision_usage is not None and prompt_tokens is not None
             and sum(count for _, count in vision_usage.by_source) > prompt_tokens):
         _invalid()
@@ -110,6 +114,7 @@ def decode_generation_metadata(payload: Any) -> GenerationMetadata:
         finished=data["finished"], finish_reason=reason, stop_reason=stop,
         vision_usage=vision_usage,
         prompt_tokens=prompt_tokens,
+        cached_tokens=cached_tokens,
         completion_tokens=_count(output.get("completion_tokens")),
         first_token_id=_count(output.get("first_token_id")),
         last_token_id=_count(output.get("last_token_id")),
@@ -132,12 +137,19 @@ class GenerationMetadataState:
             if (previous.completion_tokens is not None and current.completion_tokens is not None
                     and current.completion_tokens < previous.completion_tokens):
                 _invalid()
+            if (previous.cached_tokens is not None and current.cached_tokens is not None
+                    and current.cached_tokens < previous.cached_tokens):
+                _invalid()
             if previous.vision_usage is not None and current.vision_usage != previous.vision_usage:
                 _invalid()
             current = replace(current,
                 prompt_tokens=current.prompt_tokens if current.prompt_tokens is not None else previous.prompt_tokens,
                 first_token_id=current.first_token_id if current.first_token_id is not None else previous.first_token_id,
+                cached_tokens=current.cached_tokens if current.cached_tokens is not None else previous.cached_tokens,
             )
+        if (current.cached_tokens is not None and current.prompt_tokens is not None
+                and current.cached_tokens > current.prompt_tokens):
+            _invalid()
         if (current.vision_usage is not None and current.prompt_tokens is not None
                 and sum(count for _, count in current.vision_usage.by_source) > current.prompt_tokens):
             _invalid()
@@ -170,6 +182,11 @@ def apply_engine_usage(usage: dict[str, Any], metadata: GenerationMetadata | Non
     result = dict(usage)
     if metadata.prompt_tokens is not None:
         result["prompt_tokens"] = metadata.prompt_tokens
+    if metadata.cached_tokens is not None and metadata.cached_tokens <= result["prompt_tokens"]:
+        result["prompt_tokens_details"] = {
+            **result.get("prompt_tokens_details", {}),
+            "cached_tokens": metadata.cached_tokens,
+        }
     if metadata.completion_tokens is not None:
         result["completion_tokens"] = metadata.completion_tokens
         if "completion_tokens_details" in result:

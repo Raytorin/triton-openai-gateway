@@ -9,19 +9,13 @@ from fastapi import HTTPException
 
 from .cpu_work import checkpoint
 from .context_errors import ContextLengthExceeded
+from .exact_template import ExactTemplateRenderer, contains_decimal
 from .multimodal import normalize_message_content
 from .openai_contract import structured_outputs_parameter
 from .qwen import chat_template_accepts_keyword
 from .schemas import ChatCompletionRequest, ChatMessage
-from .settings import TRITON_DEFAULT_STOP_SEQUENCE, logger
+from .settings import TRITON_DEFAULT_STOP_SEQUENCE
 from .tool_parsers import normalize_tool_calls_for_template
-
-
-CLIENT_ERROR_PREFIXES = (
-    "Error fetching response:",
-    "Не удалось обработать запрос",
-    "Не удалось обработать запрос через Triton",
-)
 
 
 def build_conversation(
@@ -29,16 +23,36 @@ def build_conversation(
 ) -> list[dict[str, Any]]:
     conversation: list[dict[str, Any]] = []
     for message in messages:
-        content = normalize_message_content(message.content)
-        if message.role == "assistant" and _is_client_error_content(content):
-            continue
-
+        assistant = message.role == "assistant"
+        raw_content = message.content
+        if isinstance(raw_content, list):
+            parts = []
+            for part in raw_content:
+                if isinstance(part, dict) and part.get("type") == "refusal":
+                    if not assistant or not isinstance(part.get("refusal"), str):
+                        raise HTTPException(400, "Only assistant messages support string refusal content")
+                    part = {"type": "text", "text": part["refusal"]}
+                parts.append(part)
+            raw_content = parts
+        content = normalize_message_content(raw_content)
+        if message.refusal is not None:
+            if not assistant:
+                raise HTTPException(400, "Only assistant messages support refusal")
+            # Replay the public refusal through the ordinary template content.
+            if isinstance(content, list):
+                content.append({"type": "text", "text": message.refusal})
+            else:
+                content = f"{content}\n{message.refusal}" if content else message.refusal
         message_dict: dict[str, Any] = {
-            "role": message.role,
+            # OpenAI's developer instruction has the model-side system role.
+            # Normalize once so template behavior does not depend on model names.
+            "role": "system" if message.role == "developer" else message.role,
             "content": content,
         }
+        if "phase" in message.model_fields_set:
+            message_dict["phase"] = message.phase
         message_extra = getattr(message, "model_extra", None) or {}
-        if preserve_reasoning and message.role == "assistant":
+        if preserve_reasoning and assistant:
             reasoning = message_extra.get("reasoning_content", message_extra.get("reasoning"))
             if isinstance(reasoning, str):
                 message_dict["reasoning_content"] = reasoning
@@ -51,15 +65,40 @@ def build_conversation(
                     else value
                 )
         conversation.append(message_dict)
+    _order_complete_tool_results(conversation)
     return conversation
 
 
-def _is_client_error_content(content: Any) -> bool:
-    if not isinstance(content, str):
-        return False
+def _order_complete_tool_results(conversation: list[dict[str, Any]]) -> None:
+    """Keep tool results in call order for templates that omit call IDs.
 
-    stripped = content.strip()
-    return any(stripped.startswith(prefix) for prefix in CLIENT_ERROR_PREFIXES)
+    Only reorder an adjacent batch with a one-to-one ID match. Partial and
+    older histories without enough information keep their original order.
+    """
+    for index, message in enumerate(conversation):
+        calls = message.get("tool_calls")
+        if message["role"] != "assistant" or not isinstance(calls, list) or len(calls) < 2:
+            continue
+
+        start = index + 1
+        end = start + len(calls)
+        if end > len(conversation) or (end < len(conversation) and conversation[end]["role"] == "tool"):
+            continue
+        results = conversation[start:end]
+        if any(result["role"] != "tool" for result in results):
+            continue
+
+        call_ids = [call.get("id") for call in calls if isinstance(call, dict)]
+        if any(not isinstance(call_id, str) or not call_id for call_id in call_ids):
+            continue
+        expected_ids = set(call_ids)
+        if len(expected_ids) != len(calls):
+            continue
+
+        results_by_id = {result["tool_call_id"]: result for result in results
+                         if isinstance(result.get("tool_call_id"), str)}
+        if results_by_id.keys() == expected_ids:
+            conversation[start:end] = [results_by_id[call_id] for call_id in call_ids]
 
 
 def _is_tool_choice_none(tool_choice: Any) -> bool:
@@ -138,6 +177,12 @@ def has_tool_result(conversation: list[dict[str, Any]]) -> bool:
     return any(message.get("role") in {"tool", "function"} for message in conversation)
 
 
+def has_tool_history(messages: list[ChatMessage]) -> bool:
+    return any(message.role in {"tool", "function"}
+               or (message.role == "assistant" and (message.model_extra or {}).get("tool_calls"))
+               for message in messages)
+
+
 def add_system_instruction(
     conversation: list[dict[str, Any]],
     instruction: str | None,
@@ -194,6 +239,7 @@ class RequestTokenizer:
         method = tokenizer.apply_chat_template
         self._chat_template = chat_template if chat_template_accepts_keyword(method, "chat_template") else None
         self._tools = deepcopy(tools) if tools and chat_template_accepts_keyword(method, "tools") else None
+        self._exact_renderer = None
 
     def __getattr__(self, name):
         return getattr(self._tokenizer, name)
@@ -212,6 +258,10 @@ class RequestTokenizer:
             options["chat_template"] = self._chat_template
         if self._tools and _native_tools:
             options["tools"] = self._tools
+        if contains_decimal(conversation) or contains_decimal(options):
+            if self._exact_renderer is None:
+                self._exact_renderer = ExactTemplateRenderer()
+            return self._exact_renderer.render(self._tokenizer, conversation, options)
         return self._tokenizer.apply_chat_template(conversation, **options)
 
 
@@ -430,6 +480,9 @@ def build_sampling_parameters(
     if request.presence_penalty is not None:
         sampling["presence_penalty"] = float(request.presence_penalty)
 
+    if request.frequency_penalty is not None:
+        sampling["frequency_penalty"] = float(request.frequency_penalty)
+
     stop = normalize_triton_stop_sequence(request.stop)
     if stop:
         sampling["stop"] = stop
@@ -450,21 +503,9 @@ def build_sampling_parameters(
     return sampling
 
 
-def normalize_triton_stop_sequence(stop: str | list[str] | None) -> str | None:
-    # Triton vLLM HTTP generate endpoint accepts only scalar parameter values.
-    # Keep richer stop handling in gateway post-processing, not in Triton payload.
-    if isinstance(stop, str):
-        return stop
-
-    if isinstance(stop, list):
-        for item in stop:
-            if item:
-                logger.warning(
-                    "Triton HTTP generate accepts one stop string; using first stop sequence"
-                )
-                return str(item)
-
-    return TRITON_DEFAULT_STOP_SEQUENCE
+def normalize_triton_stop_sequence(stop: str | list[str] | None) -> str | list[str]:
+    # Transports without native list support enforce caller stops locally.
+    return stop or TRITON_DEFAULT_STOP_SEQUENCE
 
 
 def build_usage(

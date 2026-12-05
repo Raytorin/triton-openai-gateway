@@ -17,10 +17,12 @@ from typing import Any
 
 import anyio
 
+from .cpu_work import run_cpu
 from .media_preprocessing import (
     VisualItem,
     VllmMediaProcessingError,
     VllmMediaSettings,
+    _decode_audio_attachments,
     _extract_video_frames,
     _extract_pdf_text_pages,
     _image_payload_to_item,
@@ -170,6 +172,12 @@ async def prepare_vllm_media_conversation(
         dir=str(temp_parent) if temp_parent else None,
     ) as directory:
         work_dir = Path(directory)
+        # Check the entire audio budget before running ASR or any auxiliary
+        # LLM calls for a mixed-media request.
+        audios = (
+            await run_cpu(_decode_audio_attachments, media.audios, work_dir, settings)
+            if media.audios else ()
+        )
 
         # Existing images are included when a request also contains extended media.
         for image_index, payload in enumerate(media.images, start=1):
@@ -320,18 +328,10 @@ async def prepare_vllm_media_conversation(
                 )
             )
 
-        for audio_index, payload in enumerate(media.audios, start=1):
-            audio_path = await asyncio.to_thread(
-                _materialize_payload,
-                payload,
-                "audio",
-                work_dir,
-                audio_index,
-                settings,
-            )
-            transcript = await asyncio.to_thread(
+        for audio_index, audio in enumerate(audios, start=1):
+            transcript = await run_cpu(
                 _transcribe_audio,
-                audio_path,
+                audio,
                 settings,
             )
             logger.info(
@@ -937,8 +937,10 @@ def _summary_sampling(
         "max_tokens": min(max(max_tokens, 64), settings.summary_max_tokens),
         "temperature": min(float(sampling_parameters.get("temperature", 0.2)), 0.3),
     }
-    # Auxiliary summaries use a non-thinking prompt and their own output budget.
+    # Auxiliary summaries use their own text output and token budget.
     result.pop("thinking_token_budget", None)
+    result.pop("structured_outputs", None)
+    result.pop("stop", None)
     return result
 
 

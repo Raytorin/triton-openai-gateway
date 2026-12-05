@@ -8,7 +8,40 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from .schemas import ResponseFormat
+from .openai_errors import OpenAIHTTPError
+from .schemas import ChatCompletionRequest, ResponseFormat
+
+
+def validate_chat_parameters(request: ChatCompletionRequest) -> None:
+    """Reject requested features that the gateway cannot honor."""
+    unsupported = {
+        "n": request.n not in (None, 1),
+        "logprobs": request.logprobs is True,
+        "top_logprobs": request.top_logprobs not in (None, 0),
+        "logit_bias": bool(request.logit_bias),
+        "functions": bool(request.functions),
+        "function_call": request.function_call is not None,
+        "modalities": request.modalities not in (None, ["text"]),
+        "audio": request.audio is not None,
+        "moderation": request.moderation is not None,
+        "prediction": request.prediction is not None,
+        "prompt_cache_options": request.prompt_cache_options is not None,
+        "prompt_cache_retention": request.prompt_cache_retention is not None,
+        "service_tier": request.service_tier not in (None, "auto", "default"),
+        "store": request.store is True,
+        "verbosity": request.verbosity is not None,
+        "web_search_options": request.web_search_options is not None,
+    }
+    if request.stream_options is not None:
+        unsupported["stream_options.include_usage"] = (
+            not request.stream and request.stream_options.include_usage is True
+        )
+        unsupported["stream_options.include_obfuscation"] = (
+            request.stream_options.include_obfuscation is True
+        )
+    for name, enabled in unsupported.items():
+        if enabled:
+            raise OpenAIHTTPError(400, f"Unsupported Chat parameter: {name}", param=name)
 
 
 def structured_outputs_parameter(

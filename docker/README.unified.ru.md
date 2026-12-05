@@ -9,6 +9,10 @@
 и использует общее окружение Python 3.12 / vLLM 0.32 / CUDA 12.9. Оба рецепта
 копируют актуальный код gateway и собственного backend из checkout.
 
+В релиз входят образы Classic и Unified. Для DeepSeek используйте Unified.
+Отдельный рецепт DeepSeek нужен для сборки Unified и доступен для отката
+на отдельное окружение DeepSeek.
+
 | Рецепт | Runtime и назначение |
 | --- | --- |
 | `Dockerfile.triton-gateway` | NVIDIA Triton `26.10-vllm-python-py3` с закреплённым digest и NVIDIA vLLM `0.31`, официальный вариант по умолчанию |
@@ -23,7 +27,7 @@ checkpoint описаны в [руководстве DeepSeek](README.deepseek.m
 
 ## Локальная сборка
 
-Все три шага выполняются из одного checkout gateway `0.7.0`. Дополнительное
+Все три шага выполняются из одного checkout gateway `0.8.0`. Дополнительное
 окружение и unified-образ рассчитаны на `linux/amd64`. Веса моделей
 подключаются отдельно.
 
@@ -35,8 +39,8 @@ checkpoint описаны в [руководстве DeepSeek](README.deepseek.m
      -t triton-openai-gateway:official-local .
    ```
 
-2. Если проверенный runtime-артефакт ещё не собран, создайте аддитивный
-   DeepSeek-образ:
+2. Если проверенный runtime-артефакт ещё не собран, соберите локальный
+   DeepSeek-образ, который используется на следующем шаге:
 
    ```sh
    docker build --platform linux/amd64 \
@@ -119,6 +123,14 @@ docker run --rm --network none --runtime runc --user 1000:1000 \
    python3 /opt/tritonserver/tests/runtime_audio_smoke.py &&
    python3 /opt/tritonserver/tests/runtime_media_smoke.py'
 ```
+
+CPU smoke-тест по умолчанию загружает две тестовые модели последовательно.
+Каждая модель запускает дочерний процесс Python и ждёт отчёт о runtime до 60
+секунд. Для проверки параллельного старта запустите
+`runtime_unified_smoke.py --model-load-thread-count=2`. Параметр действует
+на процесс Triton, который запускает тест. В Helm число потоков загрузки можно
+задать отдельно через `triton.extraArgs`, передав
+`--model-load-thread-count=<число>`.
 
 Перед использованием unified-кандидата проверьте manifests и полное замыкание
 зависимостей, затем CPU import/spawn, регрессии gateway/client/media и реальный

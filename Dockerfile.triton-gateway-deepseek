@@ -45,7 +45,7 @@ PYINPUT
 COPY backends/vllm_deepseek/launch.py backends/vllm_deepseek/runtime.py /opt/tritonserver/backends/vllm_deepseek/
 RUN /opt/envs/vllm032-cu129/bin/python3.12 -I /opt/tritonserver/backends/vllm_deepseek/launch.py --exec /opt/envs/vllm032-cu129/bin/python3.12 -m ensurepip \
     && /opt/envs/vllm032-cu129/bin/python3.12 -I /opt/tritonserver/backends/vllm_deepseek/launch.py --exec /opt/envs/vllm032-cu129/bin/python3.12 -m pip download \
-       --require-hashes --only-binary=:all: --dest /tmp/deepseek-wheelhouse \
+       --no-cache-dir --require-hashes --only-binary=:all: --dest /tmp/deepseek-wheelhouse \
        --index-url https://pypi.org/simple \
        --extra-index-url https://download.pytorch.org/whl/cu129 \
        --extra-index-url https://flashinfer.ai/whl --extra-index-url https://flashinfer.ai/whl/cu129 \

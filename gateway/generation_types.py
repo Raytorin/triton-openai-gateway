@@ -15,6 +15,8 @@ from fastapi.responses import StreamingResponse
 
 from .admission import AdmissionLease
 from .context_errors import ContextLengthExceeded
+from .generation_timeouts import GenerationTimeout
+from .openai_errors import OpenAIHTTPError
 
 
 @dataclass
@@ -57,7 +59,7 @@ async def backend_events(source: AsyncIterator[str]) -> AsyncIterator[Generation
     """Adapt existing backend serializers at one boundary; no HTTP loopback."""
     try:
         async for frame in source:
-            for line in frame.splitlines():
+            for line in frame.replace("\r", "\n").split("\n"):
                 if not line.startswith("data:"):
                     continue
                 data = line[5:].strip()
@@ -78,7 +80,7 @@ async def backend_events(source: AsyncIterator[str]) -> AsyncIterator[Generation
 
 def stream_error_payload(exc: Exception) -> dict[str, Any]:
     """Build a public stream error without forwarding backend diagnostics."""
-    if isinstance(exc, ContextLengthExceeded):
+    if isinstance(exc, (ContextLengthExceeded, GenerationTimeout, OpenAIHTTPError)):
         return exc.error
     client_error = isinstance(exc, HTTPException) and exc.status_code < 500
     kind = "invalid_request_error" if client_error else "server_error"

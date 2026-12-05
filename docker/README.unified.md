@@ -9,6 +9,10 @@ track. `Dockerfile.triton-gateway-unified` is a separate, explicit choice for a
 shared Python 3.12 / vLLM 0.32 / CUDA 12.9 execution environment. Both recipes
 copy the current gateway and custom backend code from the checkout.
 
+The release image choices are Classic and Unified. Use Unified for DeepSeek.
+The additive DeepSeek recipe supplies the build input for Unified and remains
+available for rollback to a separate DeepSeek environment.
+
 | Recipe | Runtime and role |
 | --- | --- |
 | `Dockerfile.triton-gateway` | Digest-pinned NVIDIA Triton `26.10-vllm-python-py3` with NVIDIA vLLM `0.31`, the default official track |
@@ -24,7 +28,7 @@ ABI or driver requirements.
 
 ## Build locally
 
-Build from the same gateway `0.7.0` checkout for all three steps. The optional
+Build from the same gateway `0.8.0` checkout for all three steps. The optional
 environment and unified image target `linux/amd64`. Model weights are supplied
 separately.
 
@@ -36,8 +40,8 @@ separately.
      -t triton-openai-gateway:official-local .
    ```
 
-2. If a verified runtime artifact is not already available, build the additive
-   DeepSeek image:
+2. If a verified runtime artifact is unavailable, build the additive DeepSeek
+   image as a local input for Unified:
 
    ```sh
    docker build --platform linux/amd64 \
@@ -118,6 +122,13 @@ docker run --rm --network none --runtime runc --user 1000:1000 \
    python3 /opt/tritonserver/tests/runtime_audio_smoke.py &&
    python3 /opt/tritonserver/tests/runtime_media_smoke.py'
 ```
+
+The native CPU smoke loads its two probe models sequentially by default. Each
+probe starts a fresh Python child and allows 60 seconds to receive the runtime
+report. Use `runtime_unified_smoke.py --model-load-thread-count=2` to exercise
+parallel startup. The smoke option applies only to the Triton process started
+by the test. To set the load thread count in a Helm deployment, pass
+`--model-load-thread-count=<count>` through `triton.extraArgs`.
 
 Before using a unified candidate, verify its manifests and full dependency
 closure, then run CPU import/spawn checks, gateway/client/media regressions, and

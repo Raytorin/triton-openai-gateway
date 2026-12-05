@@ -1,17 +1,26 @@
 # SPDX-FileCopyrightText: 2026 Raytorin
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, StrictBool, StrictStr, field_validator, model_validator
+from pydantic import BaseModel, Field, StrictBool, StrictStr, ValidationInfo, field_validator, model_validator
 
 
 class ChatMessage(BaseModel):
     role: str
     # OpenAI permits assistant tool-call messages without a content field.
     content: Any | None = None
+    refusal: StrictStr | None = None
+    phase: Literal["commentary", "final_answer"] | None = None
 
     model_config = {"extra": "allow"}
+
+    @field_validator("phase")
+    @classmethod
+    def validate_phase(cls, value, info: ValidationInfo):
+        if value is not None and info.data.get("role") != "assistant":
+            raise ValueError("Only assistant messages support phase")
+        return value
 
 
 class JsonSchemaResponseFormat(BaseModel):
@@ -54,6 +63,9 @@ class ChatTemplateKwargs(BaseModel):
 
 class ChatStreamOptions(BaseModel):
     include_usage: StrictBool | None = None
+    include_obfuscation: StrictBool | None = None
+
+    model_config = {"extra": "forbid"}
 
 
 class ChatCompletionRequest(BaseModel):
@@ -61,12 +73,14 @@ class ChatCompletionRequest(BaseModel):
     messages: list[ChatMessage]
     tools: list[dict[str, Any]] | None = None
     tool_choice: Any | None = None
-    temperature: float | None = 0.2
+    parallel_tool_calls: StrictBool | None = None
+    temperature: float | None = Field(default=0.2, ge=0, le=2, allow_inf_nan=False)
     max_tokens: int | None = Field(default=None, gt=0, strict=True)
     max_completion_tokens: int | None = Field(default=None, gt=0, strict=True)
-    top_p: float | None = None
+    top_p: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
     top_k: int | None = Field(default=None, ge=-1, strict=True)
     presence_penalty: float | None = Field(default=None, ge=-2, le=2)
+    frequency_penalty: float | None = Field(default=None, ge=-2, le=2)
     stop: str | list[str] | None = None
     repetition_penalty: float | None = None
     seed: int | None = Field(
@@ -75,7 +89,7 @@ class ChatCompletionRequest(BaseModel):
         le=2**63 - 1,
     )
     response_format: ResponseFormat | None = None
-    stream: bool = False
+    stream: StrictBool = False
     stream_options: ChatStreamOptions | None = None
     debug: bool = False
     include_reasoning: bool | None = None
@@ -83,8 +97,34 @@ class ChatCompletionRequest(BaseModel):
     reasoning_effort: StrictStr | None = None
     thinking_token_budget: int | None = Field(default=None, ge=0, strict=True)
     lora_name: str | None = None
+    # Client metadata has no sampling semantics.
+    metadata: dict[str, str] | None = None
+    user: str | None = None
+    safety_identifier: str | None = None
+    prompt_cache_key: str | None = None
+    n: int | None = Field(default=None, ge=1, strict=True)
+    logprobs: StrictBool | None = None
+    top_logprobs: int | None = Field(default=None, ge=0, le=20, strict=True)
+    logit_bias: dict[str, int] | None = None
+    functions: list[dict[str, Any]] | None = None
+    function_call: Any | None = None
+    modalities: list[Literal["text", "audio"]] | None = None
+    audio: dict[str, Any] | None = None
+    moderation: dict[str, Any] | None = None
+    prediction: dict[str, Any] | None = None
+    prompt_cache_options: dict[str, Any] | None = None
+    prompt_cache_retention: str | None = None
+    service_tier: str | None = None
+    store: StrictBool | None = None
+    verbosity: str | None = None
+    web_search_options: dict[str, Any] | None = None
 
-    model_config = {"extra": "allow"}
+    model_config = {"extra": "forbid"}
+
+    @field_validator("stream", mode="before")
+    @classmethod
+    def normalize_nullable_stream(cls, value):
+        return False if value is None else value
 
     @field_validator("top_k")
     @classmethod
@@ -93,16 +133,38 @@ class ChatCompletionRequest(BaseModel):
             raise ValueError("top_k must be -1 or a positive integer")
         return value
 
+    @field_validator("stop")
+    @classmethod
+    def validate_stop(cls, value):
+        if value is None or value == []:
+            return None
+        stops = [value] if isinstance(value, str) else value
+        if len(stops) > 4 or any(not item for item in stops):
+            raise ValueError("stop accepts up to four nonempty strings")
+        return value
+
+
+TokenId = Annotated[int, Field(strict=True, ge=0)]
+
 
 class EmbeddingsRequest(BaseModel):
     model: str
-    input: str | list[str] | list[int] | list[list[int]]
-    dimensions: int | None = None
-    encoding_format: str | None = "float"
+    input: str | list[str] | list[TokenId] | list[list[TokenId]]
+    dimensions: int | None = Field(default=None, gt=0, strict=True)
+    encoding_format: Literal["float", "base64"] | None = "float"
     user: str | None = None
     lora_name: str | None = None
 
     model_config = {"extra": "allow"}
+
+    @field_validator("input")
+    @classmethod
+    def validate_input(cls, value):
+        if not value or (isinstance(value, list) and any(
+            isinstance(item, (str, list)) and not item for item in value
+        )):
+            raise ValueError("Embedding input must contain nonempty text or token sequences")
+        return value
 
 
 class HybridEmbeddingsRequest(EmbeddingsRequest):

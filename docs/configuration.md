@@ -53,8 +53,16 @@ For the S3 repository flow, the watcher creates a stable link under
 version. The root follows `WATCHER_MODEL_DIR`, `TMP_ROOT`, Triton's
 `TMPDIR`, then `/tmp`, in that order.
 
-The watcher retires replaced/unlinked versions and older, unpublished duplicates
-of the same model, backend, and numeric version. Selection happens before path
+For a local path passed to Triton's `--model-repository`, the watcher creates
+the same link from Triton's ready-version index. If multiple versions are
+ready, it selects the highest one. Unloading a model removes its link, while
+the source files stay in the repository and may be mounted read-only. This
+works with the image entrypoint in both Docker and Kubernetes. When using S3
+and local repositories together, keep the temporary checkout directory separate
+from the local repositories so the watcher can manage the S3 copies safely.
+
+For S3 checkouts, the watcher retires replaced/unlinked versions and older,
+unpublished duplicates of the same model, backend, and numeric version. Selection happens before path
 repair and preserves the original `model.json` timestamp during repair, so a
 rewritten copy cannot look newer, including after a watcher restart.
 Retirement is recorded in `.watcher-retired.json`; these copies are not published
@@ -194,7 +202,8 @@ example is [`examples/gateway.vllm-multimodal.json`](../examples/gateway.vllm-mu
     "pdf_chunk_pages": 2,
     "video_fps": 1.0,
     "video_max_frames": 32,
-    "audio_asr_model": ""
+    "audio_asr_model": "",
+    "audio_max_seconds": 600
   }
 }
 ```
@@ -208,7 +217,7 @@ Important groups:
 | `pdf_*` | PDF extraction mode, rendering, chunking, and reduce limits |
 | `pdf_rag` | Optional embedding model and retrieval parameters |
 | `video_*` | Sampling FPS, frame count, pixel budget, and chunk size |
-| `audio_*` | Local ASR model, device, and chunk overlap |
+| `audio_*` | Local ASR model, device, chunk overlap, and decoded audio duration limit |
 | `max_remote_media_bytes` | Download limit for remote content |
 | `context_compression` | Context overflow, rolling-summary, and fallback policy |
 | `rerank` | Execution limits, post-score strategies, and optional SQLite source |
@@ -218,6 +227,19 @@ Important groups:
 The `pdf_rag.embedding_model` value must name an embedding model already loaded
 in the same Triton server. Retrieval is used only when enough text can be
 extracted from the PDF.
+
+Setting `generation.supports_vision` to `false` rejects images sent to
+Chat Completions and Responses with HTTP 400.
+
+For native MP4 video in Chat, Gateway can reserve context based on the sampled
+frames when it can verify the video processor settings. It uses the configured
+frame and pixel limits as a fallback.
+
+For Chat requests that use local ASR, `vllm_multimodal.audio_max_seconds` limits
+the total decoded duration across all audio attachments. The default is 600 seconds.
+`VLLM_MEDIA_AUDIO_MAX_SECONDS` overrides the model setting. Both are capped by
+`VLLM_MULTIMODAL_MAX_AUDIO_SECONDS`. Requests above the limit receive HTTP 413
+before inference.
 
 ### Hybrid And Sparse Embeddings
 
@@ -435,8 +457,7 @@ revealed by `include_reasoning: true`. Under `separate`, a supporting switchable
 Qwen template accepts both thinking and non-thinking requests for the same
 loaded model. Request controls never change shared model/tokenizer state.
 
-Capabilities are validated against the actual resolved chat template's
-fingerprint and profile, not just the model name. A fixed non-thinking template
+Capabilities are determined by probing the selected chat template. A fixed non-thinking template
 accepts `false` and rejects `true`; a fixed thinking template accepts `true`
 when server policy permits it and rejects `false`. Unknown keys or invalid
 subfield types in `chat_template_kwargs` fail with HTTP 422; an unsupported
@@ -466,9 +487,26 @@ configuration error (500); an unsupported unmapped client value remains 400.
 Omitting effort keeps the template default. Mapped effort still requires
 thinking and cannot be combined with constrained JSON output.
 
+The gateway identifies the DeepSeek V4.1 profile from the backend or model
+metadata. It probes the template's thinking prefix, and checks DSML only when
+the request uses tools or includes tool history. Compatible revisions are
+picked up with the model's tokenizer. The offline token validator still checks artifact hashes
+against the selected reference.
+
+With the official DeepSeek-V4.1-Flash-1017 template (revision `08c8657`),
+`minimal` and `low` render effort 50, `medium`, `high` and `xhigh` render 75,
+and `max` renders 100. `none` turns thinking off unless
+`chat_template_kwargs.enable_thinking` explicitly enables it and server policy
+allows it. The earlier DeepSeek-V4.1-Flash template still renders `medium` as 62.
+
 Responses accepts `reasoning.effort` and applies the same model-specific policy
-as Chat's `reasoning_effort`. Chat sampling also accepts `top_k` (`-1` or a positive integer) and
-`presence_penalty` (from `-2` to `2`); these are passed to generation.
+as Chat's `reasoning_effort`. Chat accepts `top_k` (`-1` or a positive integer),
+`presence_penalty` and `frequency_penalty` (both from `-2` to `2`), and up to
+four nonempty `stop` strings. An empty stop list uses the default behavior.
+Chat accepts `user`, `metadata`, `safety_identifier`, and `prompt_cache_key`
+for SDK compatibility. These fields do not change generation. Requests for
+unsupported behavior, such as multiple choices, logprobs, or stored
+completions, are rejected before inference.
 
 See the [paired Qwen3.6 requests](../examples/REQUEST_EXAMPLES.en.md#qwen36-27b-fp8-thinking-on-and-off)
 for generation on/off and visibility examples. Local template and request
@@ -544,10 +582,19 @@ set the corresponding environment variables.
 | `WATCHER_CLEANUP_INTERVAL_SECONDS` | `30` | Minimum interval between cleanup attempts for one copy |
 | `WATCHER_PROC_ROOT` | `/proc` | Process inventory mount used to protect in-use copies; use a complete container inventory |
 | `GATEWAY_PORT` | `8080` | FastAPI listen port |
-| `REQUEST_TIMEOUT_SECONDS` | `600` | Upstream request timeout |
+| `REQUEST_TIMEOUT_SECONDS` | `600` | Maximum duration of a generation call to Triton. Also the existing upstream transport timeout for calls other than generation. Helm `gateway.requestTimeoutSeconds` |
+| `GATEWAY_GENERATION_FIRST_TOKEN_TIMEOUT_SECONDS` | `120` | Maximum wait for the first generated token, including Triton queueing and prefill. Helm `gateway.generationFirstTokenTimeoutSeconds` |
+| `GATEWAY_GENERATION_IDLE_TIMEOUT_SECONDS` | `60` | Maximum pause after the first generated token. New tokens reset this timer. Helm `gateway.generationIdleTimeoutSeconds` |
 | `GATEWAY_MAX_REQUEST_BODY_BYTES` | `268435456` | Maximum HTTP request body |
 | `TOKENIZER_PRELOAD` | `true` | Preload active tokenizers at startup |
 | `TOKENIZER_TRUST_REMOTE_CODE` | `true` | Allow model tokenizer remote code |
+
+These limits use finite positive values in seconds. The total starts when the
+gateway calls Triton and stays fixed while tokens arrive. Configure the first-token
+limit for the longest expected inputs, including time spent waiting inside Triton.
+The first-token and idle limits apply when the backend reports generation
+progress. The idle limit excludes time spent delivering buffered output to the
+client. A backend that returns only a completed result uses the total limit.
 
 ### Gateway Watchdog
 
@@ -613,11 +660,12 @@ models. Every waiting request counts toward both queue limits and uses the
 shorter of their queue timeouts. Queue overflow or expiry returns HTTP `429`.
 
 
-Global defaults use `GATEWAY_MAX_INFLIGHT_REQUESTS`,
-`GATEWAY_MAX_QUEUE_SIZE`, and `GATEWAY_QUEUE_TIMEOUT_SECONDS`. Route overrides
-use `GATEWAY_CHAT_*`, `GATEWAY_MEDIA_*`, `GATEWAY_EMBEDDINGS_*`, and
-`GATEWAY_RERANK_*`. Per-model `gateway.json` takes precedence for configured
-routes.
+Global limits use `GATEWAY_MAX_INFLIGHT_REQUESTS`, `GATEWAY_MAX_QUEUE_SIZE`,
+and `GATEWAY_QUEUE_TIMEOUT_SECONDS`. Each model/route field is taken from the
+model's `gateway.json` when it supplies a valid value. Otherwise, Gateway uses the applicable
+`GATEWAY_CHAT_*`, `GATEWAY_MEDIA_*`, `GATEWAY_EMBEDDINGS_*`, or
+`GATEWAY_RERANK_*` environment variable, including Helm values, and falls back
+to the built-in defaults if unset.
 
 ### Logging And Debugging
 
@@ -669,6 +717,21 @@ See the [chart README](../helm/triton-gateway/README.md) for focused deployment
 examples.
 
 ### Chat streaming usage and errors
+
+With `stream=true`, declaring `tools` does not buffer the full response on the
+gRPC and HTTP generation streams. Text arrives in `delta.content` even when
+`tool_choice="auto"` does not select a function. Tool calls arrive in
+`delta.tool_calls`: the first delta carries `index`, `id`, `type`, and the
+complete function name. Append subsequent `function.arguments` fragments by
+`index`. JSON arguments stream as generated; XML parameters are converted using
+the function schema as each parameter completes. Execute calls after the stream
+finishes successfully. A token limit can leave arguments incomplete and returns
+`finish_reason="length"`.
+
+No additional request flag or model-name override is needed. The parser supports
+the existing JSON `<tool_call>` and function/parameter XML formats. Ambiguous bare
+JSON without tool markers is parsed at completion. The standard Python chat
+adapter uses unary `/infer`, so its SSE response is available after inference.
 
 For `stream=true`, set `stream_options.include_usage=true` to receive token
 usage in a separate final chunk with `choices: []`, before `[DONE]`. The ordinary

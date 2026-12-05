@@ -9,6 +9,7 @@ import os
 import time
 from dataclasses import dataclass
 from functools import lru_cache
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -99,7 +100,7 @@ class AdmissionController:
         self._lock = asyncio.Lock()
         self._condition = asyncio.Condition()
 
-    async def acquire(self, route: str, model: str, model_path: Path) -> AdmissionLease:
+    async def acquire(self, route: str, model: str, model_path: Path | None) -> AdmissionLease:
         policy = load_admission_policy(model_path, route)
         global_gate = await self._gate(
             ("global", policy.global_gate),
@@ -166,10 +167,12 @@ class AdmissionController:
             return gate
 
 
-def load_admission_policy(model_path: Path, route: str) -> AdmissionPolicy:
-    config_path = model_path / "gateway.json"
-    modified_ns = config_path.stat().st_mtime_ns if config_path.is_file() else 0
-    configured = _read_admission_config(str(config_path), modified_ns)
+def load_admission_policy(model_path: Path | None, route: str) -> AdmissionPolicy:
+    configured = {}
+    if model_path is not None:
+        config_path = model_path / "gateway.json"
+        modified_ns = config_path.stat().st_mtime_ns if config_path.is_file() else 0
+        configured = _read_admission_config(str(config_path), modified_ns)
     route_config = configured.get(route, {})
     if not isinstance(route_config, dict):
         route_config = {}
@@ -182,6 +185,8 @@ def load_admission_policy(model_path: Path, route: str) -> AdmissionPolicy:
     prefix = "MEDIA" if route == "media" else route.upper()
     if route == "media":
         default_inflight, default_queue = 4, 16
+    elif route == "audio":
+        default_inflight, default_queue = 1, 8
     elif route == "rerank":
         # A Python reranker normally owns one GPU model instance.
         default_inflight, default_queue = 1, 64
@@ -233,12 +238,10 @@ def _configured_int(
     *,
     allow_zero: bool = False,
 ) -> int:
-    if env_name in os.environ:
-        return _env_int(env_name, default, allow_zero=allow_zero)
     try:
-        value = int(configured.get(key, default))
-    except (TypeError, ValueError):
-        value = default
+        value = int(configured[key])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return _env_int(env_name, default, allow_zero=allow_zero)
     minimum = 0 if allow_zero else 1
     return max(value, minimum)
 
@@ -249,13 +252,11 @@ def _configured_float(
     env_name: str,
     default: float,
 ) -> float:
-    if env_name in os.environ:
-        return _env_float(env_name, default)
     try:
-        value = float(configured.get(key, default))
-    except (TypeError, ValueError):
-        value = default
-    return max(value, 0.001)
+        value = float(configured[key])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return _env_float(env_name, default)
+    return max(value, 0.001) if isfinite(value) else _env_float(env_name, default)
 
 
 def _env_int(name: str, default: int, *, allow_zero: bool = False) -> int:

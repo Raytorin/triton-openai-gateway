@@ -226,12 +226,15 @@ _KNOWN_PATHS = {
     "/v1/rerank",
     "/v2/rerank",
     "/v1/chat/completions",
+    "/v1/audio/transcriptions",
     "/v1/responses",
     "/responses",
 }
 
 
 def metric_path(path: str) -> str:
+    if path.startswith("/v1/models/"):
+        return "/v1/models/{model_id}"
     return path if path in _KNOWN_PATHS else "other"
 
 

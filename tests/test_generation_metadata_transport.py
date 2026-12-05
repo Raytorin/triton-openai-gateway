@@ -203,7 +203,10 @@ async def test_tool_stream_retains_metadata_through_parser(reason, expected):
     raw = '<tool_call>{"name":"weather","arguments":{"city":"London"}}</tool_call>'
     generated = GenerationOutput(raw, decode_generation_metadata(envelope(7, reason)))
     tools = [{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}]
-    with patch.object(tc, "call_triton_multimodal", AsyncMock(return_value=generated)):
+    async def backend_deltas(*args, **kwargs):
+        yield generated
+
+    with patch.object(tc, "stream_triton_text_deltas", backend_deltas):
         events = [x async for x in tc.stream_tool_aware_multimodal_response(
             chat_request(), FakeTokenizer(), "prompt", {"max_tokens": 2}, [], tools)]
     last = parse_sse(events)[-1]
@@ -214,7 +217,8 @@ async def test_tool_stream_retains_metadata_through_parser(reason, expected):
 @run_async
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("reason", ["stop", "length", "abort"])
-async def test_chat_http_boundary_exposes_true_finish_or_typed_error(tmp_path, stream, reason):
+@pytest.mark.parametrize("cached_tokens", [None, 0, 8])
+async def test_chat_http_boundary_exposes_true_finish_or_typed_error(tmp_path, stream, reason, cached_tokens):
     from gateway.admission import AdmissionLease
     import gateway.app as gateway_app
     import gateway.generation as generation
@@ -222,7 +226,10 @@ async def test_chat_http_boundary_exposes_true_finish_or_typed_error(tmp_path, s
     (tmp_path / "config.json").write_text('{"model_type":"qwen3"}')
     (tmp_path / "tokenizer_config.json").write_text('{"chat_template":"{% if enable_thinking %}<think>{% endif %}"}')
     (tmp_path / "gateway.json").write_text('{"reasoning":{"mode":"separate"}}')
-    client = Client([Result(metadata=envelope(reason=reason))])
+    metadata = envelope(reason=reason)
+    if cached_tokens is not None:
+        metadata["cached_tokens"] = cached_tokens
+    client = Client([Result(metadata=metadata)])
     with (patch.object(gateway_app.registry, "resolve", return_value=tmp_path),
           patch.object(gateway_app.registry, "validate_route"),
           patch.object(gateway_app.registry, "get_backend", return_value="vllm_multimodal"),
@@ -249,7 +256,46 @@ async def test_chat_http_boundary_exposes_true_finish_or_typed_error(tmp_path, s
         assert payload["choices"][0]["finish_reason"] == reason
         assert payload["usage"]["prompt_tokens"] == 42
         assert payload["usage"]["completion_tokens"] == 1
+        assert payload["usage"].get("prompt_tokens_details") == (
+            None if cached_tokens is None else {"cached_tokens": cached_tokens}
+        )
         assert response.headers["x-token-usage-source"] == "backend-preferred"
+
+
+@run_async
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("cached_tokens", [None, 0, 8])
+async def test_responses_http_boundary_exposes_engine_cache_usage(tmp_path, stream, cached_tokens):
+    from gateway.admission import AdmissionLease
+    import gateway.app as gateway_app
+
+    (tmp_path / "model.json").write_text('{"max_model_len":1024}')
+    metadata = envelope()
+    if cached_tokens is not None:
+        metadata["cached_tokens"] = cached_tokens
+    client = Client([Result(b"hello", metadata)])
+    with (patch.object(gateway_app.registry, "resolve", return_value=tmp_path),
+          patch.object(gateway_app.registry, "validate_route"),
+          patch.object(gateway_app.registry, "get_backend", return_value="vllm_multimodal"),
+          patch.object(gateway_app.registry, "get_tokenizer_async", AsyncMock(return_value=(FakeTokenizer(), tmp_path))),
+          patch.object(gateway_app.admission, "acquire", AsyncMock(return_value=AdmissionLease([]))),
+          patch.object(tc, "get_grpc_client", AsyncMock(return_value=client))):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gateway_app.app), base_url="http://test") as api:
+            response = await api.post("/v1/responses", json={
+                "model": "test-metadata", "input": "hi", "max_output_tokens": 99, "stream": stream,
+            })
+    assert response.status_code == 200
+    if stream:
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+        payload = next(event["response"] for event in events if event["type"] == "response.completed")
+    else:
+        payload = response.json()
+    assert payload["usage"]["input_tokens_details"] == {
+        "cached_tokens": cached_tokens if cached_tokens is not None else 0,
+        "cached_tokens_source": "unavailable" if cached_tokens is None else "backend",
+        "cache_write_tokens": 0,
+        "cache_write_tokens_source": "unavailable",
+    }
 
 
 @run_async

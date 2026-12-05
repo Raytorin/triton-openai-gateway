@@ -22,13 +22,76 @@ sys.path.insert(0, str(ROOT))
 
 def serve():
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from types import SimpleNamespace
     from unittest.mock import AsyncMock, patch
     from fastapi.testclient import TestClient
     from gateway.app import app
+    from gateway.asr import AudioOptionError, Timestamp
+    from gateway.audio_models import AUDIO_TRANSCRIPTIONS_PATH
+    from gateway.context_errors import ContextLengthExceeded
+    from gateway.generation_timeouts import GenerationTimeout
     from gateway.generation_types import GenerationResult, GenerationStream, GenerationEvent
 
     captured = []
+
+    async def streamed_tools(request):
+        from types import SimpleNamespace
+        from gateway.generation_metadata import GenerationOutput, decode_generation_metadata
+        from gateway.generation_types import generation_stream
+        from gateway.triton_client import _stream_tool_aware_output
+
+        class Tokenizer:
+            def __call__(self, text, **kwargs):
+                return SimpleNamespace(input_ids=text.split())
+
+        prompt = request.messages[-1].content
+        if prompt == "Unused tools":
+            fragments = [
+                "The answer begins while the model is still generating the remaining text. ",
+                "A declared function does not require the model to call it. ",
+                "The final sentence completes the answer.",
+            ]
+        elif prompt == "Tools XML":
+            fragments = [
+                '<tool_call><function=weather>',
+                '<parameter=city>Paris</parameter>', '</function></tool_call>',
+                '<tool_call><function=weather>',
+                '<parameter=city>London</parameter>', '</function></tool_call>',
+            ]
+        else:
+            fragments = [
+                '<tool_call>{"name":"weather","arguments":{"city":"Pa',
+                'ris"}}</tool_call>',
+                '<tool_call>{"name":"weather","arguments":{"city":"Lon',
+                'don"}}</tool_call>',
+            ]
+
+        async def source():
+            for fragment in fragments:
+                yield GenerationOutput(fragment)
+            metadata = decode_generation_metadata({
+                "version": 1, "finished": True, "prompt_tokens": 5,
+                "outputs": [{"index": 0, "finish_reason": "stop", "stop_reason": None,
+                             "completion_tokens": 17}],
+            })
+            yield GenerationOutput("", metadata)
+
+        events = _stream_tool_aware_output(
+            request, Tokenizer(), "fixture prompt", {"max_tokens": 128},
+            request.tools, None, None, source(),
+        )
+        return generation_stream(events, media_type="text/event-stream", headers={})
+
     async def generate(request, **kwargs):
+        if request.model == "tool-stream-fixture":
+            return await streamed_tools(request)
+        if request.model in {"late-timeout-fixture", "late-context-fixture"}:
+            async def failed_after_output():
+                yield GenerationEvent("fixture", 1, request.model, {"content": "Partial text"})
+                if request.model == "late-timeout-fixture":
+                    raise GenerationTimeout("generation_idle_timeout")
+                raise ContextLengthExceeded(100, 101)
+            return GenerationStream(failed_after_output(), headers={})
         if request.model in {"invalid-request-fixture", "media-limit-fixture"}:
             from fastapi import HTTPException
             if request.model == "media-limit-fixture":
@@ -152,6 +215,30 @@ def serve():
                     side_effect=AssertionError("Overflow must be rejected before inference"))))
                 return TestClient(app).post(path, json=body)
 
+    def audio_response(body, content_type):
+        def transcribe(file, profile, *, language, prompt, temperature, timestamps):
+            assert file.read() == b"sample audio"
+            if prompt and len(prompt.split()) > 224:
+                raise AudioOptionError("prompt", "The Whisper prompt exceeds the 224-token limit.")
+            words = (Timestamp("Sample", 0.05, 0.45),) if timestamps in {"word", "both"} else ()
+            segments = ()
+            if timestamps in {"segment", "both"}:
+                segments = (SimpleNamespace(
+                    text="Sample audio.", start=0.05, end=0.75, seek=0, tokens=(4403, 659),
+                    temperature=0.0, avg_logprob=-0.3, compression_ratio=0.5, no_speech_prob=0.02,
+                ),)
+            return SimpleNamespace(
+                text="Sample audio.", duration=0.8, language=language or "english",
+                chunks=words, words=words, segments=segments,
+            )
+
+        models = '{"audio-fixture":{"model":"fixture-whisper"}}'
+        with (
+            patch.dict(os.environ, {"GATEWAY_AUDIO_TRANSCRIPTION_MODELS": models}),
+            patch("gateway.audio_transcriptions.transcribe", transcribe),
+        ):
+            return TestClient(app).post(AUDIO_TRANSCRIPTIONS_PATH, content=body, headers={"Content-Type": content_type})
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -161,15 +248,20 @@ def serve():
             self.end_headers()
             self.wfile.write(json.dumps(captured).encode())
         def do_POST(self):
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            captured.append({"path": self.path, "body": body})
-            if body.get("model") == "deepseek-fixture":
-                response = deepseek_response(body, captured[-1])
-            elif body.get("model") == "context-overflow-fixture":
-                response = context_response(self.path, body)
+            payload = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == AUDIO_TRANSCRIPTIONS_PATH:
+                captured.append({"path": self.path})
+                response = audio_response(payload, self.headers["Content-Type"])
             else:
-                with patch("gateway.responses.generation.generate", generate), patch("gateway.app.generate", generate):
-                    response = TestClient(app).post(self.path, json=body)
+                body = json.loads(payload)
+                captured.append({"path": self.path, "body": body})
+                if body.get("model") == "deepseek-fixture":
+                    response = deepseek_response(body, captured[-1])
+                elif body.get("model") == "context-overflow-fixture":
+                    response = context_response(self.path, body)
+                else:
+                    with patch("gateway.responses.generation.generate", generate), patch("gateway.app.generate", generate):
+                        response = TestClient(app).post(self.path, json=body)
             self.send_response(response.status_code)
             for k,v in response.headers.items():
                 if k.lower() not in {"transfer-encoding", "connection"}:
@@ -243,26 +335,41 @@ def check_clients(url):
     for start in client_starts:
         assert "max_output_tokens" not in captured[start]["body"]
         assert captured[start+1]["body"]["max_output_tokens"] == 77
-    # Characterize the provider adapter boundary: LiteLLM raises small limits
-    # before they reach our API. This is not gateway compatibility for 1..15.
+    # LiteLLM raises small positive limits to 16 before sending them to the gateway.
     boundary_start = len(captured)
     direct = client.responses.create(model="test", input="Hello", max_output_tokens=1, store=False)
     adapted = lite(input="Hello", max_output_tokens=1, store=False)
     assert direct.max_output_tokens == 1
     assert adapted.max_output_tokens == 16
-    for invalid in (0, -1, True, False):
+    invalid_limits = (0, -1, False)
+    for invalid in (*invalid_limits, True):
         try:
             client.responses.create(model="test", input="Hello", max_output_tokens=invalid, store=False)
-        except openai.BadRequestError:
-            pass
+        except openai.BadRequestError as exc:
+            assert exc.status_code == 400, (invalid, exc)
         else:
             raise AssertionError(f"Gateway accepted invalid limit: {invalid!r}")
-        assert lite(input="Hello", max_output_tokens=invalid, store=False).max_output_tokens == 16
+        if invalid is True:
+            # LiteLLM treats True as 1 when applying the minimum.
+            assert lite(input="Hello", max_output_tokens=invalid, store=False).max_output_tokens == 16
+            continue
+        try:
+            lite(input="Hello", max_output_tokens=invalid, store=False)
+        except litellm.BadRequestError as exc:
+            assert exc.status_code == 400, (invalid, exc)
+        else:
+            raise AssertionError(f"LiteLLM accepted invalid limit: {invalid!r}")
+
+    boundary = httpx.get(url+"/captured").json()[boundary_start:]
+    assert boundary[0]["body"]["max_output_tokens"] == 1
+    assert boundary[1]["body"]["max_output_tokens"] == 16
+    for record, expected in zip(boundary[3::2], (*invalid_limits, 16), strict=True):
+        actual = record["body"]["max_output_tokens"]
+        assert type(actual) is type(expected) and actual == expected, (actual, expected)
+
     for name, create in (("openai", lambda **kw: client.responses.create(model="test", **kw)), ("litellm", lite)):
         events = list(create(input="exhaust-output", stream=True, max_output_tokens=16, store=False))
-        # LiteLLM 1.103.0 relabels the terminal event but preserves response.status.
-        expected_type = "response.incomplete" if name == "openai" else "response.completed"
-        assert events[-1].type == expected_type
+        assert events[-1].type == "response.incomplete", (name, events[-1].type)
         assert events[-1].response.status == "incomplete"
         assert events[-1].response.output == []
         assert events[-1].response.incomplete_details.reason == "max_output_tokens"
@@ -278,11 +385,6 @@ def check_clients(url):
         else:
             raise AssertionError("Revisit SDK incomplete handling: helper behavior changed")
     captured = httpx.get(url+"/captured").json()
-    boundary = captured[boundary_start:]
-    assert boundary[0]["body"]["max_output_tokens"] == 1
-    assert boundary[1]["body"]["max_output_tokens"] == 16
-    for index in range(2, 10, 2):
-        assert boundary[index+1]["body"]["max_output_tokens"] == 16
     usage_start = len(captured)
     chat_messages = [{"role": "user", "content": "Hello"}]
     for include_usage in (True, False):
@@ -306,6 +408,25 @@ def check_clients(url):
     captured = httpx.get(url+"/captured").json()
     assert [row["body"]["stream_options"]["include_usage"] for row in captured[usage_start:]] == [True, True, False, False]
     print("openai/litellm: Chat SSE include_usage forwarded and SDK usage recovered")
+    compatibility_fields = {
+        "metadata": {"trace": "fixture"}, "user": "fixture-user",
+        "safety_identifier": "fixture-safety", "prompt_cache_key": "fixture-cache",
+    }
+    chat = client.chat.completions.create(model="test", messages=chat_messages, stream=None,
+                                         **compatibility_fields)
+    assert chat.choices[0].message.content == "It is sunny"
+    body = httpx.get(url+"/captured").json()[-1]["body"]
+    assert all(body.get(key) == value for key, value in compatibility_fields.items())
+    try:
+        client.chat.completions.create(model="test", messages=chat_messages, n=2)
+    except openai.BadRequestError as exc:
+        assert exc.status_code == 400
+        assert exc.type == "invalid_request_error" and exc.param == "n", exc.body
+        assert exc.body["message"] == "Unsupported Chat parameter: n", exc.body
+    else:
+        raise AssertionError("Gateway silently accepted multiple Chat choices")
+    print("openai: Chat SDK metadata remains accepted and unsupported controls return HTTP 400")
+    check_tool_stream_clients(url, client, litellm)
     reasoning = {"effort": "low"}
     response = client.responses.create(model="test", input="Hello", reasoning=reasoning, store=False)
     assert response.reasoning.effort == "low"
@@ -477,14 +598,158 @@ def check_clients(url):
             else:
                 raise AssertionError(f"{route}: non-context HTTP {status} was accepted")
     print("openai/litellm: Chat/Responses context overflow, streaming preflight, and non-context errors passed")
+    sample = ("sample.wav", b"sample audio", "audio/wav")
+    transcription = client.audio.transcriptions.create(
+        model="audio-fixture", file=sample, response_format="verbose_json", timestamp_granularities=["word"],
+    )
+    assert transcription.text == "Sample audio." and transcription.language == "english"
+    assert transcription.words[0].word == "Sample" and transcription.words[0].end == 0.45
+    with openai.OpenAI(
+        base_url=url+"/v1", api_key="fixture", max_retries=0, _strict_response_validation=True,
+    ) as strict:
+        combined_audio = strict.audio.transcriptions.create(
+            model="audio-fixture", file=sample, response_format="verbose_json",
+            timestamp_granularities=["segment", "word"],
+        )
+        assert combined_audio.words[0].end == 0.45
+        segment = combined_audio.segments[0]
+        assert segment.tokens == [4403, 659] and segment.avg_logprob == -0.3
+        assert segment.no_speech_prob == 0.02 and segment.seek == 0
+        assert combined_audio.usage.seconds == 0.8
+        try:
+            strict.audio.transcriptions.create(model="audio-fixture", file=sample, prompt="sample " * 225)
+        except openai.BadRequestError as exc:
+            assert exc.status_code == 400 and exc.param == "prompt"
+        else:
+            raise AssertionError("The OpenAI SDK accepted an oversized Whisper prompt")
+    lite_audio = litellm.transcription(
+        model="openai/audio-fixture", file=sample, api_base=url+"/v1", api_key="fixture", max_retries=0,
+        response_format="verbose_json", timestamp_granularities=["word", "segment"],
+    )
+    assert lite_audio.text == "Sample audio." and lite_audio.words and lite_audio.segments, lite_audio
+    assert lite_audio.model_dump()["usage"]["seconds"] == 0.8
+    print("openai/litellm: multipart audio, combined timestamps, strict segment fields and prompt errors passed")
+    with openai.OpenAI(base_url=url+"/v1", api_key="fixture", max_retries=0,
+                       _strict_response_validation=True) as strict:
+        response = strict.responses.create(model="test", input="Hello", include=[], store=False)
+        assert response.output_text == "It is sunny"
+        details = response.usage.input_tokens_details
+        assert details.cached_tokens == details.cache_write_tokens == 0
+        assert details.model_extra["cached_tokens_source"] == "unavailable"
+        for model, detail_code, terminal_code in (
+            ("late-timeout-fixture", "generation_timeout", "server_error"),
+            ("late-context-fixture", "context_length_exceeded", "invalid_prompt"),
+        ):
+            with strict.responses.create(model=model, input="Hello", store=False, stream=True) as stream:
+                events = list(stream)
+            assert events[-2].type == "error" and events[-2].code == detail_code
+            assert events[-1].type == "response.failed" and events[-1].response.error.code == terminal_code
+    print("openai: strict Responses SDK parses successful JSON and terminal stream errors")
     captured = httpx.get(url+"/captured").json()
     print(json.dumps({"openai": version("openai"), "litellm": version("litellm"),
-        "requests": len(captured), "routes": ["/v1/responses", "/v1/chat/completions"],
+        "requests": len(captured), "routes": ["/v1/responses", "/v1/chat/completions", "/v1/audio/transcriptions"],
         "deepseek_production_gateway_requests": deep_requests, "chat_thinking_wire_cases": len(chat_cases), "reasoning_effort_forwarding": ["high", "xhigh"], "injected_default_limit": False,
-        "litellm_minimum_explicit_limit": 16, "litellm_invalid_integer_limits_normalized": True,
+        "litellm_minimum_explicit_limit": 16, "litellm_invalid_integer_limits_normalized": False,
         "sdk_incomplete_requires_terminal_event_handling": True,
-        "litellm_incomplete_event_type": "response.completed", "context_overflow_sdk_cases": context_cases}))
+        "litellm_incomplete_event_type": "response.incomplete", "context_overflow_sdk_cases": context_cases}))
     client.close()
+
+
+def check_tool_stream_clients(url, client, litellm):
+    """Consume real tool-parser output using the installed SDK event models."""
+    # The synthetic alias must advertise native streaming to the provider adapter.
+    # Otherwise LiteLLM can request a full JSON response and simulate its own SSE.
+    litellm.register_model({"openai/tool-stream-fixture": {
+        "litellm_provider": "openai", "mode": "chat", "supports_native_streaming": True,
+        "supports_function_calling": True,
+    }})
+    function = {"name": "weather", "parameters": {
+        "type": "object", "properties": {"city": {"type": "string"}}}}
+    chat_tool = {"type": "function", "function": function}
+    response_tool = {"type": "function", **function}
+
+    for sdk in ("openai", "litellm"):
+        for prompt in ("Unused tools", "Tools JSON", "Tools XML"):
+            options = {
+                "messages": [{"role": "user", "content": prompt}],
+                "tools": [chat_tool], "tool_choice": "auto", "stream": True,
+                "stream_options": {"include_usage": True},
+            }
+            if sdk == "openai":
+                stream = client.chat.completions.create(model="tool-stream-fixture", **options)
+            else:
+                stream = litellm.completion(model="openai/tool-stream-fixture",
+                    api_base=url+"/v1", api_key="fixture", drop_params=False, **options)
+            chunks = list(stream)
+            content = []
+            calls = {}
+            argument_fragments = 0
+            for chunk in chunks:
+                for choice in chunk.choices:
+                    if choice.delta.content:
+                        content.append(choice.delta.content)
+                    for call in choice.delta.tool_calls or []:
+                        assembled = calls.setdefault(call.index, {"id": "", "name": "", "arguments": ""})
+                        assembled["id"] += call.id or ""
+                        assembled["name"] += call.function.name or ""
+                        assembled["arguments"] += call.function.arguments or ""
+                        argument_fragments += bool(call.function.arguments)
+            if prompt == "Unused tools":
+                assert len(content) >= 2, (sdk, chunks)
+                assert "".join(content) == (
+                    "The answer begins while the model is still generating the remaining text. "
+                    "A declared function does not require the model to call it. "
+                    "The final sentence completes the answer."
+                )
+                assert calls == {}, (sdk, calls)
+                assert chunks[-2].choices[0].finish_reason == "stop"
+            else:
+                assert content == [], (sdk, content)
+                assert sorted(calls) == [0, 1], (sdk, calls)
+                assert argument_fragments >= 4, (sdk, prompt, chunks)
+                assert all(call["name"] == "weather" and call["id"].startswith("call_") for call in calls.values())
+                assert calls[0]["id"] != calls[1]["id"]
+                assert [json.loads(call["arguments"]) for call in calls.values()] == [
+                    {"city": "Paris"}, {"city": "London"}]
+                assert chunks[-2].choices[0].finish_reason == "tool_calls"
+            assert chunks[-1].usage.completion_tokens == 17, (sdk, chunks[-1])
+
+            response_options = {"input": prompt, "tools": [response_tool],
+                                "tool_choice": "auto", "stream": True, "store": False}
+            if sdk == "openai":
+                stream = client.responses.create(model="tool-stream-fixture", **response_options)
+            else:
+                stream = litellm.responses(model="openai/tool-stream-fixture",
+                    api_base=url+"/v1", api_key="fixture", **response_options)
+            events = list(stream)
+            assert events[-1].type == "response.completed", (sdk, events)
+            response = events[-1].response
+            assert response.usage.output_tokens == 17
+            if prompt == "Unused tools":
+                deltas = [event.delta for event in events if event.type == "response.output_text.delta"]
+                assert len(deltas) >= 2, (sdk, events)
+                assert "".join(deltas) == "".join(content)
+            else:
+                deltas = [event.delta for event in events
+                          if event.type == "response.function_call_arguments.delta"]
+                assert len(deltas) >= 4, (sdk, events)
+                assert [item.name for item in response.output] == ["weather", "weather"]
+                assert [json.loads(item.arguments) for item in response.output] == [
+                    {"city": "Paris"}, {"city": "London"}]
+                assert response.output[0].call_id != response.output[1].call_id
+
+    # SDK helpers accumulate the fragments into executable arguments as well.
+    with client.chat.completions.stream(model="tool-stream-fixture",
+        messages=[{"role": "user", "content": "Tools JSON"}], tools=[chat_tool]) as stream:
+        result = stream.get_final_completion()
+        assert [json.loads(call.function.arguments) for call in result.choices[0].message.tool_calls] == [
+            {"city": "Paris"}, {"city": "London"}]
+    with client.responses.stream(model="tool-stream-fixture", input="Tools JSON",
+                                 tools=[response_tool], store=False) as stream:
+        result = stream.get_final_response()
+        assert [json.loads(call.arguments) for call in result.output] == [
+            {"city": "Paris"}, {"city": "London"}]
+    print("openai/litellm: real parser text with unused tools, fragmented JSON/XML calls and SDK accumulation passed")
 
 
 if __name__ == "__main__":

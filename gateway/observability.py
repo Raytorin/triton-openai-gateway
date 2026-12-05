@@ -14,8 +14,12 @@ import uuid
 from typing import Any
 
 from fastapi import HTTPException
+from starlette.responses import JSONResponse
+from starlette._utils import get_route_path
 
 from . import __version__
+from .audio_models import AUDIO_TRANSCRIPTIONS_PATH, MAX_AUDIO_FILE_BYTES
+from .openai_errors import inference_error, is_openai_route, openai_error
 from .metrics import (
     HTTP_REQUEST_BODY_BYTES,
     HTTP_REQUEST_DURATION,
@@ -39,6 +43,7 @@ CEF_VERSION = __version__
 MAX_REQUEST_BODY_BYTES = int(
     os.environ.get("GATEWAY_MAX_REQUEST_BODY_BYTES", str(256 * 1024 * 1024))
 )
+MAX_AUDIO_REQUEST_BYTES = MAX_AUDIO_FILE_BYTES + 1024 * 1024
 request_id_context: ContextVar[str] = ContextVar("request_id", default="")
 trace_id_context: ContextVar[str] = ContextVar("trace_id", default="")
 traceparent_context: ContextVar[str] = ContextVar("traceparent", default="")
@@ -209,6 +214,11 @@ class RequestContextMiddleware:
         started_at = time.monotonic()
         method = str(scope.get("method") or "UNKNOWN")
         raw_path = str(scope.get("path") or "")
+        route_path = get_route_path(scope)
+        is_audio_upload = method == "POST" and route_path == AUDIO_TRANSCRIPTIONS_PATH
+        body_limit = MAX_REQUEST_BODY_BYTES
+        if is_audio_upload:
+            body_limit = min(body_limit, MAX_AUDIO_REQUEST_BYTES)
         request_trace = start_request_trace(
             method=method,
             path=raw_path,
@@ -226,11 +236,11 @@ class RequestContextMiddleware:
         trace_id = request_trace.trace_id or (
             traceparent.split("-")[1] if traceparent else ""
         )
-        request_token = request_id_context.set(request_id)
-        trace_token = trace_id_context.set(trace_id)
-        traceparent_token = traceparent_context.set(traceparent)
-        model_token = model_context.set("")
-        telemetry_token = start_generation_telemetry(
+        request_id_state = request_id_context.set(request_id)
+        trace_id_state = trace_id_context.set(trace_id)
+        traceparent_state = traceparent_context.set(traceparent)
+        model_state = model_context.set("")
+        telemetry_state = start_generation_telemetry(
             request_id,
             raw_path,
             started_at,
@@ -240,7 +250,7 @@ class RequestContextMiddleware:
         response_completed = False
         metrics_completed = False
         body_bytes = 0
-        path = metric_path(raw_path)
+        path = metric_path(AUDIO_TRANSCRIPTIONS_PATH if is_audio_upload else raw_path)
         record_http_metrics = path != "/metrics"
         if record_http_metrics:
             HTTP_REQUESTS_INFLIGHT.labels(method, path).inc()
@@ -286,17 +296,11 @@ class RequestContextMiddleware:
             )
 
         content_length = _content_length(headers.get(b"content-length", b""))
-        if content_length is not None and content_length > MAX_REQUEST_BODY_BYTES:
+        if content_length is not None and content_length > body_limit:
             status_code = 413
             body_bytes = content_length
-            body = json.dumps(
-                {
-                    "detail": (
-                        f"Request body is {content_length} bytes; maximum is "
-                        f"{MAX_REQUEST_BODY_BYTES} bytes"
-                    )
-                }
-            ).encode("utf-8")
+            detail = f"Request body is {content_length} bytes; maximum is {body_limit} bytes"
+            body = json.dumps(_body_limit_payload(detail, route_path)).encode("utf-8")
             await send(
                 {
                     "type": "http.response.start",
@@ -309,11 +313,11 @@ class RequestContextMiddleware:
             )
             await send({"type": "http.response.body", "body": body})
             complete_request()
-            reset_generation_telemetry(telemetry_token)
-            traceparent_context.reset(traceparent_token)
-            trace_id_context.reset(trace_token)
-            model_context.reset(model_token)
-            request_id_context.reset(request_token)
+            reset_generation_telemetry(telemetry_state)
+            traceparent_context.reset(traceparent_state)
+            trace_id_context.reset(trace_id_state)
+            model_context.reset(model_state)
+            request_id_context.reset(request_id_state)
             return
 
         async def receive_with_limit() -> dict[str, Any]:
@@ -321,8 +325,8 @@ class RequestContextMiddleware:
             message = await receive()
             if message.get("type") == "http.request":
                 body_bytes += len(message.get("body", b""))
-                if body_bytes > MAX_REQUEST_BODY_BYTES:
-                    raise RequestBodyTooLarge(body_bytes)
+                if body_bytes > body_limit:
+                    raise RequestBodyTooLarge(body_bytes, body_limit)
             return message
 
         async def send_with_context(message: dict[str, Any]) -> None:
@@ -359,7 +363,7 @@ class RequestContextMiddleware:
         except RequestBodyTooLarge as exc:
             status_code = 413
             if not response_started:
-                body = json.dumps({"detail": exc.detail}).encode("utf-8")
+                body = json.dumps(_body_limit_payload(exc.detail, route_path)).encode("utf-8")
                 await send(
                     {
                         "type": "http.response.start",
@@ -390,14 +394,17 @@ class RequestContextMiddleware:
                     error=str(exc),
                     exc_info=(type(exc), exc, exc.__traceback__),
                 )
-            raise
+            if response_started or not isinstance(exc, Exception) or not is_openai_route(route_path):
+                raise
+            response = JSONResponse({"error": inference_error()}, status_code=500)
+            await response(scope, receive, send_with_context)
         finally:
             complete_request()
-            reset_generation_telemetry(telemetry_token)
-            traceparent_context.reset(traceparent_token)
-            trace_id_context.reset(trace_token)
-            model_context.reset(model_token)
-            request_id_context.reset(request_token)
+            reset_generation_telemetry(telemetry_state)
+            traceparent_context.reset(traceparent_state)
+            trace_id_context.reset(trace_id_state)
+            model_context.reset(model_state)
+            request_id_context.reset(request_id_state)
 
     def _log_completed(
         self,
@@ -427,14 +434,20 @@ class RequestContextMiddleware:
 
 
 class RequestBodyTooLarge(HTTPException):
-    def __init__(self, body_bytes: int):
+    def __init__(self, body_bytes: int, body_limit: int):
         super().__init__(
             status_code=413,
             detail=(
-                f"Request body exceeds {MAX_REQUEST_BODY_BYTES} bytes "
+                f"Request body exceeds {body_limit} bytes "
                 f"(received at least {body_bytes} bytes)"
             ),
         )
+
+
+def _body_limit_payload(detail: str, route_path: str) -> dict[str, Any]:
+    if is_openai_route(route_path):
+        return {"error": openai_error(detail)}
+    return {"detail": detail}
 
 
 def _valid_traceparent(value: bytes) -> str:

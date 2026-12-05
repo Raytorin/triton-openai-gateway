@@ -7,7 +7,7 @@
   "base_inputs": "vllm032-cu129.inputs.json",
   "base_inputs_sha256": "660d74ece30eaa29b185e16d78a09cd2f133d6b263c3ca49eabf021b2fed36b9",
   "requirements": "unified-vllm032.requirements.txt",
-  "requirements_sha256": "a9c10d5adec42c9e397ab5049cd509e5c3dd19ef217d53cf7897b437eb2ba153",
+  "requirements_sha256": "44f16e9d68f0f7db3b338acef80131ead0a1ccb3b5cf122460471c204ecbaada",
   "installation_policy": "Install into the manifested base with dependency resolution, --only-binary=:all: and --require-hashes, then verify all merged pins and run strict pip check.",
   "base_overrides": {
     "protobuf": {
@@ -113,10 +113,10 @@
     },
     {
       "name": "python-rapidjson",
-      "version": "1.25",
-      "filename": "python_rapidjson-1.25-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
-      "url": "https://files.pythonhosted.org/packages/89/db/259cafa8461482d017c65ddb0a299b39a9c4038d83f18b293e89d101ffc4/python_rapidjson-1.25-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
-      "sha256": "d425190a9cc78f46f897d0efceddc094048ea08d584340a5830f48e186607f9c"
+      "version": "1.26",
+      "filename": "python_rapidjson-1.26-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/5f/68/a847224f2a1e52c373e4ae5aaf7dad77965ef86c0769e8ebf6c9b25ae6a4/python_rapidjson-1.26-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+      "sha256": "5cd0096f6f5be204d53c140fc831e166f8005e4015d9208258041c3931ece4e3"
     },
     {
       "name": "qwen-vl-utils",

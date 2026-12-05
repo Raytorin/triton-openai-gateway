@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Raytorin
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bounded image preparation for the Responses input contract."""
+"""Image admission and bounded preparation for OpenAI-compatible inputs."""
 from __future__ import annotations
 
 import asyncio
@@ -15,13 +15,14 @@ from .multimodal import extract_media_payloads
 from .token_budget import _json
 
 
-def validate_vision(model_path: Path, tokenizer_path: Path) -> None:
+def validate_vision(model_path: Path, tokenizer_path: Path | None = None) -> None:
+    """Check the explicit model policy and, when supplied, checkpoint capability."""
     configured = _json(model_path / "gateway.json").get("generation", {}).get("supports_vision")
     if configured is not None and type(configured) is not bool:
         raise HTTPException(500, "generation.supports_vision must be a boolean")
     if configured is False:
         raise HTTPException(400, "This model does not support image input")
-    if configured is True:
+    if configured is True or tokenizer_path is None:
         return
     config = _json(tokenizer_path / "config.json")
     if isinstance(config.get("vision_config"), dict) or config.get("vision_tower"):

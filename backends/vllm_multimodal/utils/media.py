@@ -23,6 +23,13 @@ import numpy as np
 from PIL import Image
 import pymupdf
 
+from utils.video_plan import (
+    DEFAULT_MAX_SOURCE_PIXELS,
+    bounded_output_pixels as _bounded_output_pixels,
+    native_video_limits,
+    resized_frame_size,
+    select_video_frame_indices,
+)
 from utils.vision_usage import BuiltMediaPrompt
 
 
@@ -33,8 +40,6 @@ DATA_URL_RE = re.compile(
 DEFAULT_MAX_MEDIA_BYTES = 256 * 1024 * 1024
 DEFAULT_MAX_REQUEST_BYTES = 768 * 1024 * 1024
 DEFAULT_MAX_MEDIA_ITEMS = 64
-DEFAULT_MAX_SOURCE_PIXELS = 100_000_000
-DEFAULT_MAX_OUTPUT_PIXELS = 4_194_304
 DEFAULT_VIDEO_FPS = 2.0
 DEFAULT_VIDEO_MAX_FRAMES = 128
 DEFAULT_VIDEO_MAX_TOTAL_FRAMES = 256
@@ -87,11 +92,10 @@ def decode_video_values(
     max_frames = _positive_int(
         parameters.get("video_max_frames"), DEFAULT_VIDEO_MAX_FRAMES
     )
-    max_frames = min(max_frames, _env_positive_int("VLLM_MULTIMODAL_MAX_VIDEO_FRAMES", 256))
     max_pixels = _non_negative_int(
         parameters.get("video_max_pixels"), DEFAULT_VIDEO_MAX_PIXELS
     )
-    max_pixels = _bounded_output_pixels(max_pixels)
+    max_frames, max_pixels = native_video_limits(max_frames, max_pixels)
 
     max_total_frames = _env_positive_int(
         "VLLM_MULTIMODAL_MAX_TOTAL_VIDEO_FRAMES", DEFAULT_VIDEO_MAX_TOTAL_FRAMES
@@ -312,25 +316,6 @@ def decode_media_value(value: Any) -> EncodedMedia:
     return EncodedMedia(decoded, mime_type=mime_type, format=media_format)
 
 
-def select_video_frame_indices(
-    total_frames: int,
-    source_fps: float,
-    sample_fps: float,
-    max_frames: int,
-) -> list[int]:
-    if total_frames <= 0:
-        return []
-    if total_frames == 1:
-        return [0]
-
-    source_fps = source_fps if source_fps > 0 else sample_fps
-    desired = max(int(math.ceil(total_frames * sample_fps / source_fps)), 2)
-    desired = min(desired, max_frames, total_frames)
-    return sorted(
-        set(int(round(index)) for index in np.linspace(0, total_frames - 1, desired))
-    )
-
-
 def expand_pdf_placeholders(
     prompt: str,
     page_counts: list[int],
@@ -505,10 +490,9 @@ def _render_pdf(
 
 
 def _resize_image(image: Image.Image, max_pixels: int) -> Image.Image:
-    if not max_pixels or image.width * image.height <= max_pixels:
+    size = resized_frame_size(image.width, image.height, max_pixels)
+    if size == image.size:
         return image
-    scale = math.sqrt(max_pixels / (image.width * image.height))
-    size = (max(1, int(image.width * scale)), max(1, int(image.height * scale)))
     return image.resize(size, Image.Resampling.LANCZOS)
 
 
@@ -657,10 +641,3 @@ def _env_positive_int(name: str, default: int) -> int:
     if value is None or value == "":
         return default
     return _positive_int(value, default)
-
-
-def _bounded_output_pixels(configured: int) -> int:
-    hard_limit = _env_positive_int(
-        "VLLM_MULTIMODAL_MAX_OUTPUT_PIXELS", DEFAULT_MAX_OUTPUT_PIXELS
-    )
-    return min(configured or hard_limit, hard_limit)

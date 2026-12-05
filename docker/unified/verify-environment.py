@@ -21,7 +21,7 @@ FORBIDDEN = {"tritonserver", "tritonfrontend", "nvidia-tritonserver", "nvidia-tr
 IMPORTS = (
     "fastapi", "pydantic", "httpx", "tritonclient.grpc", "rapidjson",
     "deepseek_recipe", "accelerate", "qwen_vl_utils", "numpy", "av", "soundfile", "soxr",
-    "decord", "fitz", "opentelemetry.exporter.otlp.proto.http.trace_exporter",
+    "decord", "fitz", "python_multipart", "opentelemetry.exporter.otlp.proto.http.trace_exporter",
 )
 
 

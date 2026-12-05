@@ -35,6 +35,7 @@ import threading
 import time
 import traceback
 from collections import Counter
+from contextlib import aclosing, asynccontextmanager
 from typing import Dict, List
 
 import numpy as np
@@ -42,6 +43,7 @@ import triton_python_backend_utils as pb_utils
 from vllm.engine.arg_utils import AsyncEngineArgs
 
 from utils.device_config import local_parallel_world_size
+from utils.engine_health import StreamProgress
 from utils.hybrid_embeddings import load_pooling_model_metadata
 from utils.metrics import (
     RequestTokenAccumulator,
@@ -55,6 +57,77 @@ from utils.vllm_backend_utils import build_async_engine_client_from_engine_args
 
 _VLLM_ENGINE_ARGS_FILENAME = "model.json"
 _MULTI_LORA_ARGS_FILENAME = "multi_lora.json"
+_CANCELLATION_POLL_SECONDS = 0.25
+
+
+class _ClientRequestCancelled(Exception):
+    pass
+
+
+class _GenerationCancellation:
+    """Watch Triton cancellation independently of vLLM output cadence."""
+
+    def __init__(self, response_sender):
+        self._is_cancelled = getattr(response_sender, "is_cancelled", None)
+        self.started = False
+        self._loop = asyncio.get_running_loop()
+        self._scope = asyncio.timeout(None)
+        self._stopped = asyncio.Event()
+        self._initial_check = None
+        self._poller = None
+
+    async def start(self):
+        if self._is_cancelled is not None:
+            # Triton waits for a synchronous IPC reply. Use the loop's bounded
+            # worker pool so the check does not block all engine requests.
+            self._initial_check = self._loop.run_in_executor(None, self._is_cancelled)
+            cancelled = await asyncio.shield(self._initial_check)
+            self._initial_check = None
+            if cancelled:
+                raise _ClientRequestCancelled
+            self._poller = asyncio.create_task(self._poll())
+        self.started = True
+
+    async def stop(self):
+        self._stopped.set()
+        if not self._scope.expired():
+            self._scope.reschedule(None)
+        # A terminal response frees Triton's response factory. Wait for any
+        # running check to release its reference before sending that response.
+        if self._poller is not None:
+            await asyncio.shield(self._poller)
+            self._poller = None
+        if self._initial_check is not None:
+            await asyncio.shield(self._initial_check)
+            self._initial_check = None
+
+    async def _poll(self):
+        while not self._stopped.is_set():
+            try:
+                async with asyncio.timeout(_CANCELLATION_POLL_SECONDS):
+                    await self._stopped.wait()
+                return
+            except TimeoutError:
+                pass
+            if self._stopped.is_set():
+                return
+            if await self._loop.run_in_executor(None, self._is_cancelled):
+                if not self._stopped.is_set():
+                    self._scope.reschedule(self._loop.time())
+                return
+
+    @asynccontextmanager
+    async def watch(self, source):
+        try:
+            async with self._scope, aclosing(source):
+                try:
+                    yield source
+                finally:
+                    await self.stop()
+        except TimeoutError as exc:
+            if not self._scope.expired():
+                raise
+            raise _ClientRequestCancelled from exc
 
 
 class TritonPythonModel:
@@ -223,7 +296,17 @@ class TritonPythonModel:
         self._enable_health_check = self._get_bool_config_param(
             "ENABLE_VLLM_HEALTH_CHECK"
         )
-        self._is_healthy = True
+        self._is_healthy = False
+        self._engine_health_lock = threading.Lock()
+        parameter = "VLLM_STREAM_STALL_WARNING_SECONDS"
+        try:
+            warning_seconds = int(self._get_string_config_param(parameter) or "60")
+            if warning_seconds < 0:
+                raise ValueError
+        except ValueError:
+            raise ValueError(f"{parameter} must be a nonnegative integer") from None
+        self._stream_progress = StreamProgress(warning_seconds)
+        self._stream_stall_timer = None
 
         # Initialize engine arguments
         # TODO: Move this into _init_engine(), after moving check metrics enabled.
@@ -260,6 +343,7 @@ class TritonPythonModel:
         self._response_queue = queue.Queue(maxsize=response_queue_size)
         self._response_thread = threading.Thread(target=self._response_loop)
         self._response_thread.start()
+        self._is_healthy = True
         log_event(
             self.logger,
             "backend.ready",
@@ -385,6 +469,8 @@ class TritonPythonModel:
                     self._llm_engine_start_cv.notify_all()
                     return
             raise e
+        finally:
+            self._is_healthy = False
 
         self._llm_engine = None
         log_event(
@@ -545,13 +631,9 @@ class TritonPythonModel:
             # To signal shutdown a None item will be added to the queue.
             if item is None:
                 break
-            response_state, response, response_flag = item
-            response_sender = response_state["response_sender"]
+            response_sender, response, response_flag = item
             try:
                 response_sender.send(response, response_flag)
-                # Stop checking for cancellation if the last response is generated.
-                if not response_state["last_response_generated"]:
-                    response_state["is_cancelled"] = response_sender.is_cancelled()
             except Exception as e:
                 log_event(
                     self.logger,
@@ -605,7 +687,23 @@ class TritonPythonModel:
 
         return request_task_name
 
+    def is_ready(self):
+        """Answer Triton with local lifecycle state and vLLM's cached failure flag."""
+        engine = getattr(self, "_llm_engine", None)
+        return (
+            getattr(self, "_is_healthy", False)
+            and engine is not None
+            and not self._llm_engine_shutdown_event.is_set()
+            and not getattr(engine, "errored", False)
+        )
+
     def execute(self, requests):
+        if not self.is_ready():
+            engine = getattr(self, "_llm_engine", None)
+            if getattr(engine, "errored", False):
+                self._mark_engine_unhealthy()
+            self._respond_unavailable(requests)
+            return None
         if self._enable_health_check and not self._check_health(requests):
             return None
         for request in requests:
@@ -618,6 +716,17 @@ class TritonPythonModel:
                 asyncio.run_coroutine_threadsafe(coro, self._event_loop)
         return None
 
+    async def _abort_request(self, request):
+        details = dict(
+            level="warning",
+            model=self.args.get("model_name", ""),
+            request_id=request.request_id,
+            engine_request_id=request.id,
+        )
+        log_event(self.logger, "request.cancelling", **details)
+        await self._llm_engine.abort(request.id)
+        log_event(self.logger, "request.cancelled", **details)
+
     async def _infer(self, request):
         started_at = time.monotonic()
         first_output_at = None
@@ -626,15 +735,13 @@ class TritonPythonModel:
         request_id = get_triton_request_id(request)
         engine_request_id = ""
         stream = False
+        waiting_for_output = False
         response_sender = request.get_response_sender()
-        response_state = {
-            "response_sender": response_sender,
-            "is_cancelled": False,
-            "last_response_generated": False,  # last response ready but not yet sent
-        }
         self._ongoing_request_count += 1
         decrement_ongoing_request_count = True
         token_accumulator = RequestTokenAccumulator()
+        cancellation = _GenerationCancellation(response_sender)
+
         try:
             request_task_name = self._validate_request_task_name(request)
             if request_task_name == "generate":
@@ -648,6 +755,7 @@ class TritonPythonModel:
                         self.supported_loras,
                         model_name=self.args.get("model_name", ""),
                         prompt_preparer=make_prompt_preparer(self._llm_engine),
+                        before_submit=cancellation.start,
                     )
                 else:
                     request = GenerateRequest(
@@ -657,6 +765,7 @@ class TritonPythonModel:
                         self.logger,
                         model_name=self.args.get("model_name", ""),
                         prompt_preparer=make_prompt_preparer(self._llm_engine),
+                        before_submit=cancellation.start,
                     )
             elif request_task_name == "embed":
                 request = EmbedRequest(
@@ -677,71 +786,47 @@ class TritonPythonModel:
 
             request_id = request.request_id
             engine_request_id = request.id
-            stream = bool(request.stream)
-
-            response_iterator = request.execute()
+            warn_on_stream_stall = (
+                request_task_name == "generate"
+                and self._stream_progress.warning_seconds > 0
+            )
 
             request_output_state = {}
-            async for request_output in response_iterator:
-                if first_output_at is None:
-                    first_output_at = time.monotonic()
-                token_accumulator.observe(request_output)
-                # Cancellation state will be checked by the response loop and written to
-                # the response state if streaming. If not streaming, cancellation state
-                # needs to be checked here.
-                is_cancelled = response_state["is_cancelled"]
-                if not request.stream:
-                    is_cancelled = response_sender.is_cancelled()
-                if is_cancelled:
-                    request_status = "cancelled"
-                    log_event(
-                        self.logger,
-                        "request.cancelling",
-                        level="warning",
-                        model=self.args.get("model_name", ""),
-                        request_id=getattr(request, "request_id", ""),
-                        engine_request_id=request.id,
-                    )
-                    await self._llm_engine.abort(request.id)
-                    log_event(
-                        self.logger,
-                        "request.cancelled",
-                        level="warning",
-                        model=self.args.get("model_name", ""),
-                        request_id=getattr(request, "request_id", ""),
-                        engine_request_id=request.id,
-                    )
+            async with cancellation.watch(request.execute()) as response_iterator:
+                async for request_output in response_iterator:
+                    stream = bool(request.stream)
+                    watch_progress = stream and warn_on_stream_stall
+                    if waiting_for_output:
+                        self._stream_progress.ended_waiting()
+                        waiting_for_output = False
+                    if watch_progress:
+                        self._stream_progress.observed_output(time.monotonic())
+                    if first_output_at is None:
+                        first_output_at = time.monotonic()
+                    token_accumulator.observe(request_output)
+                    if request_task_name == "embed" and response_sender.is_cancelled():
+                        request_status = "cancelled"
+                        await self._abort_request(request)
+                        break
+                    if request_task_name == "generate" and request_output.finished:
+                        await cancellation.stop()
 
-                    if request.stream:
-                        # Add cancelled final response to response loop.
-                        response_state["last_response_generated"] = True
-                        response = pb_utils.InferenceResponse(
-                            error=pb_utils.TritonError(
-                                message="Request was cancelled",
-                                code=pb_utils.TritonError.CANCELLED,
-                            )
+                    if stream:
+                        response = request.create_response(
+                            request_output,
+                            request_output_state,
+                            prepend_input=False,
                         )
-                        flags = pb_utils.TRITONSERVER_RESPONSE_COMPLETE_FINAL
-                        decrement_ongoing_request_count = False
-                        await self._enqueue_response(
-                            (response_state, response, flags)
-                        )
-
-                    break
-
-                # Send each response if streaming.
-                if request.stream:
-                    response = request.create_response(
-                        request_output,
-                        request_output_state,
-                        prepend_input=False,
-                    )
-                    flags = 0
-                    if request_output.finished:
-                        response_state["last_response_generated"] = True
-                        flags = pb_utils.TRITONSERVER_RESPONSE_COMPLETE_FINAL
-                        decrement_ongoing_request_count = False
-                    await self._enqueue_response((response_state, response, flags))
+                        flags = 0
+                        if request_output.finished:
+                            flags = pb_utils.TRITONSERVER_RESPONSE_COMPLETE_FINAL
+                        await self._enqueue_response((response_sender, response, flags))
+                        if flags:
+                            decrement_ongoing_request_count = False
+                        if watch_progress and not request_output.finished:
+                            self._stream_progress.started_waiting(time.monotonic())
+                            waiting_for_output = True
+                            self._schedule_stream_stall_check()
 
             # Send the last response which contains all the outputs if not streaming.
             if not request.stream:
@@ -758,6 +843,26 @@ class TritonPythonModel:
                 response_sender.send(
                     response, flags=pb_utils.TRITONSERVER_RESPONSE_COMPLETE_FINAL
                 )
+
+        except _ClientRequestCancelled:
+            request_status = "cancelled"
+            stream = bool(request.stream)
+            try:
+                if cancellation.started:
+                    await self._abort_request(request)
+            finally:
+                response = pb_utils.InferenceResponse(
+                    error=pb_utils.TritonError(
+                        message="Request was cancelled",
+                        code=pb_utils.TritonError.CANCELLED,
+                    )
+                )
+                flags = pb_utils.TRITONSERVER_RESPONSE_COMPLETE_FINAL
+                if stream:
+                    await self._enqueue_response((response_sender, response, flags))
+                    decrement_ongoing_request_count = False
+                else:
+                    response_sender.send(response, flags=flags)
 
         except Exception as e:
             request_status = "error"
@@ -787,6 +892,8 @@ class TritonPythonModel:
             raise e
 
         finally:
+            if waiting_for_output:
+                self._stream_progress.ended_waiting()
             if self._request_token_metrics is not None:
                 self._request_token_metrics.increment(
                     token_accumulator.prompt_tokens,
@@ -870,6 +977,67 @@ class TritonPythonModel:
             verified_request = request
         return verified_request
 
+    def _schedule_stream_stall_check(self):
+        if self._stream_stall_timer is None:
+            delay = min(5, self._stream_progress.warning_seconds)
+            self._stream_stall_timer = asyncio.get_running_loop().call_later(
+                delay, self._check_stream_stall
+            )
+
+    def _check_stream_stall(self):
+        self._stream_stall_timer = None
+        progress = self._stream_progress
+        if not self.is_ready() or not progress.waiting:
+            return
+        elapsed = progress.check_stall(time.monotonic())
+        if elapsed is not None:
+            log_event(
+                self.logger,
+                "backend.stream_stalled",
+                level="warning",
+                model=self.model_config["name"],
+                waiting_streams=progress.waiting,
+                seconds_without_output=round(elapsed, 3),
+                warning_seconds=progress.warning_seconds,
+            )
+        self._schedule_stream_stall_check()
+
+    def _mark_engine_unhealthy(self):
+        with self._engine_health_lock:
+            if not self._is_healthy:
+                return
+            self._is_healthy = False
+        log_event(
+            self.logger,
+            "backend.engine_unavailable",
+            level="error",
+            model=self.model_config["name"],
+        )
+        if self._enable_health_check:
+            try:
+                pb_utils.unload_model(self.model_config["name"])  # non-blocking
+            except Exception as error:
+                log_event(
+                    self.logger,
+                    "backend.unload_failed",
+                    level="error",
+                    model=self.model_config["name"],
+                    error_type=type(error).__name__,
+                )
+
+    @staticmethod
+    def _respond_unavailable(requests):
+        for request in requests:
+            request.get_response_sender().send(
+                pb_utils.InferenceResponse(
+                    error=pb_utils.TritonError(
+                        message="Model is unavailable due to unhealthy vLLM engine",
+                        code=pb_utils.TritonError.UNAVAILABLE,
+                    )
+                ),
+                flags=pb_utils.TRITONSERVER_RESPONSE_COMPLETE_FINAL,
+            )
+
     def _check_health(self, requests):
         coro = self._llm_engine.check_health()
         future = asyncio.run_coroutine_threadsafe(coro, self._event_loop)
@@ -885,22 +1053,13 @@ class TritonPythonModel:
                 error=str(e),
                 traceback=traceback.format_exc(),
             )
-            pb_utils.unload_model(self.model_config["name"])  # non-blocking
-            self._is_healthy = False
+            self._mark_engine_unhealthy()
         if not self._is_healthy:
-            for request in requests:
-                request.get_response_sender().send(
-                    pb_utils.InferenceResponse(
-                        error=pb_utils.TritonError(
-                            message="Model is unavailable due to unhealthy vLLM engine",
-                            code=pb_utils.TritonError.UNAVAILABLE,
-                        )
-                    ),
-                    flags=pb_utils.TRITONSERVER_RESPONSE_COMPLETE_FINAL,
-                )
+            self._respond_unavailable(requests)
         return self._is_healthy
 
     def finalize(self):
+        self._is_healthy = False
         log_event(
             self.logger,
             "backend.finalizing",
