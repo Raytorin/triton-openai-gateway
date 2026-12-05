@@ -1,10 +1,11 @@
 # DeepSeek V4.1 Flash: text and opt-in images
 
-Use the optional image described in [the build guide](../../docker/README.deepseek.md).
-This example selects the isolated vLLM 0.32 CUDA 12.9 environment; Qwen and BGE
-continue to select their existing backend. Text, reasoning and tools are supported
-by the gateway profile. This example defaults to text-only; images require the
-explicit configuration below. Audio, video, PDF and embedding requests are rejected.
+Use [the Unified image](../../docker/README.unified.md) with vLLM 0.32 and CUDA
+12.9. The example also runs with [the additive DeepSeek build](../../docker/README.deepseek.md)
+when using a separate DeepSeek environment. The gateway profile supports text,
+reasoning and tools. The default profile accepts text only. The explicit
+configuration below enables images. Audio, video, PDF and embedding requests
+are rejected.
 
 1. Provide a complete snapshot of `deepseek-ai/DeepSeek-V4.1-Flash`, revision
    `314113f8a7dadb388215396ba5fbee2c610a04d6`, through a read-only immutable local
@@ -219,7 +220,8 @@ JSON with `tool_choice=required` or a named mandatory tool is rejected before
 inference; optional `auto` and `none` remain available. CPU protocol tests verify
 forwarding and parsing, not enforcement of JSON Schema by a real GPU decoder.
 
-For a local no-weight native failure/exit gate, run inside the optional image:
+To check native Triton model startup and exit locally without weights, run inside
+the Unified image:
 
 ```sh
 python3 /opt/tritonserver/tools/deepseek/smoke-deepseek-stub.py
