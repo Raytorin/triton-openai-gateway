@@ -165,6 +165,8 @@ class GenerationOnlyModel:
                 self._llm_engine_start_cv.notify_all()
 
     def _cleanup_partial_startup(self):
+        self._reload_on_engine_failure = False
+        self._is_healthy = False
         timeout = getattr(self,'_shutdown_timeout',30.0)
         thread = getattr(self,'_event_thread',None)
         loop = getattr(self,'_event_loop',None)

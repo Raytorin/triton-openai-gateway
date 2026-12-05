@@ -31,6 +31,7 @@ import gc
 import json
 import os
 import queue
+import sys
 import threading
 import time
 import traceback
@@ -50,6 +51,7 @@ from utils.metrics import (
     RequestTokenMetrics,
     VllmStatLoggerFactory,
 )
+from utils.model_recovery import reload_enabled, schedule_reload
 from utils.observability import get_triton_request_id, log_event
 from utils.request import EmbedRequest, GenerateRequest
 from utils.vision_usage import make_prompt_preparer
@@ -58,6 +60,7 @@ from utils.vllm_backend_utils import build_async_engine_client_from_engine_args
 _VLLM_ENGINE_ARGS_FILENAME = "model.json"
 _MULTI_LORA_ARGS_FILENAME = "multi_lora.json"
 _CANCELLATION_POLL_SECONDS = 0.25
+_ENGINE_FAILURE_POLL_SECONDS = 1
 
 
 class _ClientRequestCancelled(Exception):
@@ -298,6 +301,9 @@ class TritonPythonModel:
         )
         self._is_healthy = False
         self._engine_health_lock = threading.Lock()
+        model_name = self.model_config["name"]
+        self._reload_on_engine_failure = reload_enabled(model_name)
+        self._engine_reload_requested = False
         parameter = "VLLM_STREAM_STALL_WARNING_SECONDS"
         try:
             warning_seconds = int(self._get_string_config_param(parameter) or "60")
@@ -331,7 +337,14 @@ class TritonPythonModel:
         # Setup vLLM metrics
         self._setup_metrics()
 
-        # Starting the vLLM engine and its event thread running the AsyncIO event loop.
+        # The Unified launcher loads this module before backend imports.
+        diagnostics = sys.modules.get("vllm_engine_diagnostics")
+        if diagnostics is not None:
+            diagnostics.start_session(model_name)
+        elif os.environ.get("TRITON_VLLM_STACK_DIR"):
+            log_event(self.logger, "backend.stack_diagnostics_unavailable", level="warning",
+                      model=model_name)
+
         self._init_engine()
 
         # Starting the response thread. It allows vLLM to keep making progress while
@@ -344,6 +357,18 @@ class TritonPythonModel:
         self._response_thread = threading.Thread(target=self._response_loop)
         self._response_thread.start()
         self._is_healthy = True
+        if self._reload_on_engine_failure:
+            try:
+                self._event_loop.call_soon_threadsafe(
+                    lambda: asyncio.create_task(self._observe_engine_failure())
+                )
+            except RuntimeError:
+                self._is_healthy = False
+                log_event(self.logger, "backend.engine_observer_unavailable", level="error",
+                          model=model_name)
+                return
+        if diagnostics is not None:
+            diagnostics.mark_session_ready()
         log_event(
             self.logger,
             "backend.ready",
@@ -1000,22 +1025,43 @@ class TritonPythonModel:
                 seconds_without_output=round(elapsed, 3),
                 warning_seconds=progress.warning_seconds,
             )
+            diagnostics = sys.modules.get("vllm_engine_diagnostics")
+            if diagnostics is not None:
+                diagnostics.capture_stream_stall()
         self._schedule_stream_stall_check()
+
+    async def _observe_engine_failure(self):
+        # Gateway deadlines can clear all requests before vLLM reports engine death.
+        while self._reload_on_engine_failure and not self._llm_engine_shutdown_event.is_set():
+            if getattr(self._llm_engine, "errored", False):
+                self._mark_engine_unhealthy()
+                return
+            await asyncio.sleep(_ENGINE_FAILURE_POLL_SECONDS)
 
     def _mark_engine_unhealthy(self):
         with self._engine_health_lock:
-            if not self._is_healthy:
+            if self._llm_engine_shutdown_event.is_set():
                 return
+            was_healthy = self._is_healthy
             self._is_healthy = False
-        log_event(
-            self.logger,
-            "backend.engine_unavailable",
-            level="error",
-            model=self.model_config["name"],
-        )
-        if self._enable_health_check:
+            auto_reload = self._reload_on_engine_failure
+            should_reload = (
+                auto_reload
+                and not self._engine_reload_requested
+                and getattr(self._llm_engine, "errored", False)
+            )
+            if should_reload:
+                self._engine_reload_requested = True
+        model_name = self.model_config["name"]
+        if was_healthy:
+            log_event(self.logger, "backend.engine_unavailable", level="error", model=model_name)
+        if should_reload:
+            if not schedule_reload(model_name, model_version=self.args.get("model_version")):
+                log_event(self.logger, "backend.model_reload_not_scheduled", level="error",
+                          model=model_name)
+        elif was_healthy and self._enable_health_check and not auto_reload:
             try:
-                pb_utils.unload_model(self.model_config["name"])  # non-blocking
+                pb_utils.unload_model(model_name)  # non-blocking
             except Exception as error:
                 log_event(
                     self.logger,
@@ -1059,6 +1105,7 @@ class TritonPythonModel:
         return self._is_healthy
 
     def finalize(self):
+        self._reload_on_engine_failure = False
         self._is_healthy = False
         log_event(
             self.logger,

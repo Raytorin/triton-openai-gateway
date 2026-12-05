@@ -283,9 +283,9 @@ curl -fsS http://127.0.0.1:8000/v2/models/MODEL_NAME/ready
 ```
 
 Once the backend detects engine death, the model reports unready and the
-backend rejects new requests with Triton `UNAVAILABLE`. Models with
-`ENABLE_VLLM_HEALTH_CHECK=true` retain the existing unload on a failed
-request-time health check.
+backend rejects new requests with Triton `UNAVAILABLE`. Models outside the
+optional recovery policy retain the existing unload on a failed request-time
+health check if `ENABLE_VLLM_HEALTH_CHECK=true`.
 
 The backend logs `backend.stream_stalled` once per pause when streams have
 already received engine output, at least one is awaiting more, and no stream
@@ -309,6 +309,37 @@ Keep startup and liveness pointed at the server process. A failed readiness
 probe removes the pod from normal Service routing, including its management
 routes if they use the same Service. Use direct pod access for operator
 requests while the pod is unready.
+
+### vLLM stack capture and model recovery
+
+In Unified, set `TRITON_VLLM_STACK_DIR` to an existing absolute directory owned
+by the container UID with mode `0700`. After model startup, the vLLM
+shared-memory queue message or `backend.stream_stalled` triggers a snapshot.
+The queue message is logged at INFO and can trigger before the first token.
+The snapshot contains Python stacks from EngineCore and its registered workers.
+Linux and the container security profile must allow pidfd operations. Each
+session keeps rolling files for its processes. Retain completed session
+directories according to your operating policy.
+
+For automatic recovery, point `TRITON_VLLM_RECOVERY_CONFIG` at an
+operator-managed JSON file. Use Triton explicit model control and enable
+recovery only for models with one loaded version. Each entry carries the
+parameters from the last successful load, including any `config` and
+`file:...` overrides. An empty map uses the files in the model repository.
+
+```json
+{"MODEL_NAME": {"parameters": {}}}
+```
+
+After vLLM confirms engine failure, a separate local process checks the
+affected model and makes one bounded unload and load attempt. It waits for
+model readiness. The helper uses the Triton HTTP API on loopback
+(`TRITON_HTTP_PORT`, default `8000`). A stalled-stream warning alone only
+triggers diagnostics. Watch `backend.model_recovery_failed` for failures.
+Remove the entry before planned manual model control and serialize that
+operation with the same lock. The lock is under
+`/tmp/triton-vllm-recovery-<uid>/` and is named by the hex SHA-256 of
+`<port>/<model name>`. The Triton Model Control API has no conditional unload.
 
 ## Gateway generation timeouts
 
