@@ -14,7 +14,7 @@ RUN python3 /tmp/assemble-native.py --output /unified-root
 FROM ${RUNTIME_IMAGE} AS inference
 
 FROM ${OS_IMAGE} AS unified
-ARG GATEWAY_VERSION=0.7.0
+ARG GATEWAY_VERSION=0.8.0
 ARG TRITON_IMAGE
 ARG RUNTIME_IMAGE
 ARG OS_IMAGE

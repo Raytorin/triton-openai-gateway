@@ -9,6 +9,10 @@ track. `Dockerfile.triton-gateway-unified` is a separate, explicit choice for a
 shared Python 3.12 / vLLM 0.32 / CUDA 12.9 execution environment. Both recipes
 copy the current gateway and custom backend code from the checkout.
 
+The release image choices are Classic and Unified. Use Unified for DeepSeek.
+The additive DeepSeek recipe supplies the build input for Unified and remains
+available for rollback to a separate DeepSeek environment.
+
 | Recipe | Runtime and role |
 | --- | --- |
 | `Dockerfile.triton-gateway` | Digest-pinned NVIDIA Triton `26.10-vllm-python-py3` with NVIDIA vLLM `0.31`, the default official track |
@@ -24,7 +28,7 @@ ABI or driver requirements.
 
 ## Build locally
 
-Build from the same gateway `0.7.0` checkout for all three steps. The optional
+Build from the same gateway `0.8.0` checkout for all three steps. The optional
 environment and unified image target `linux/amd64`. Model weights are supplied
 separately.
 
@@ -36,8 +40,8 @@ separately.
      -t triton-openai-gateway:official-local .
    ```
 
-2. If a verified runtime artifact is not already available, build the additive
-   DeepSeek image:
+2. If a verified runtime artifact is unavailable, build the additive DeepSeek
+   image as a local input for Unified:
 
    ```sh
    docker build --platform linux/amd64 \
