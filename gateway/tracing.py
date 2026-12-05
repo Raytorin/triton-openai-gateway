@@ -130,7 +130,7 @@ def start_request_trace(
     headers: Mapping[str, str],
     request_id: str,
 ) -> RequestTrace:
-    if not OTEL_ENABLED or path in {"/health", "/ready", "/metrics"}:
+    if not OTEL_ENABLED or path in {"/health", "/live", "/ready", "/metrics"}:
         return RequestTrace()
     configure_tracing()
     if _tracer is None:

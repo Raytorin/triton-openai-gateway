@@ -25,6 +25,7 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 import asyncio
+from contextlib import aclosing
 import json
 import os
 import time
@@ -51,6 +52,9 @@ from utils.hybrid_embeddings import (
     serialize_pooling_output,
 )
 from utils.media import build_multimodal_prompt, parse_media_parameters
+from utils.pooling_output import (
+    POOLING_TENSOR_OUTPUTS, native_pooling_task, prepare_frida_pooling, ranked_pooling_heads, requested_pooling_task,
+)
 from utils.vision_usage import BuiltMediaPrompt, unavailable_vision_usage
 from utils.observability import get_triton_request_id, log_event
 
@@ -66,6 +70,29 @@ def _get_media_preprocess_semaphore() -> asyncio.Semaphore:
     if _media_preprocess_semaphore is None:
         _media_preprocess_semaphore = asyncio.Semaphore(_MEDIA_PREPROCESS_CONCURRENCY)
     return _media_preprocess_semaphore
+
+
+async def _drain_backend_tasks(*tasks):
+    drained = asyncio.gather(*tasks, return_exceptions=True)
+    interrupted = False
+    while not drained.done():
+        try:
+            await asyncio.shield(drained)
+        except asyncio.CancelledError:
+            interrupted = True
+    if interrupted:
+        raise asyncio.CancelledError
+
+
+async def run_media_preprocessing(function, *args, **kwargs):
+    async with _get_media_preprocess_semaphore():
+        worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # A decode already in native code still owns its preprocessing slot.
+            await _drain_backend_tasks(worker)
+            raise
 
 
 class RequestBase:
@@ -87,6 +114,23 @@ class RequestBase:
         self.id = f"{self.request_id}:{random_id}" if self.request_id else random_id
         self.stream = False
         self.prepend_input = False
+
+    def _optional_tensor_values(self, name: str):
+        tensor = pb_utils.get_input_tensor_by_name(self.triton_request, name)
+        if tensor is None:
+            return []
+        return tensor.as_numpy().reshape(-1).tolist()
+
+    def _read_media_inputs(self):
+        parameter_tensor = pb_utils.get_input_tensor_by_name(self.triton_request, "media_parameters")
+        parameters = parse_media_parameters(
+            parameter_tensor.as_numpy().reshape(-1)[0] if parameter_tensor is not None else None
+        )
+        values = {
+            f"{kind}_values": self._optional_tensor_values(kind)
+            for kind in ("image", "video", "audio", "pdf")
+        }
+        return values, parameters
 
     @abstractmethod
     def _get_input_tensors(self):
@@ -135,20 +179,7 @@ class GenerateRequest(RequestBase):
         if isinstance(prompt, bytes):
             prompt = prompt.decode("utf-8")
 
-        media_parameters_tensor = pb_utils.get_input_tensor_by_name(
-            self.triton_request, "media_parameters"
-        )
-        media_parameters = parse_media_parameters(
-            media_parameters_tensor.as_numpy().reshape(-1)[0]
-            if media_parameters_tensor is not None
-            else None
-        )
-        media_values = {
-            "image_values": self._optional_tensor_values("image"),
-            "video_values": self._optional_tensor_values("video"),
-            "audio_values": self._optional_tensor_values("audio"),
-            "pdf_values": self._optional_tensor_values("pdf"),
-        }
+        media_values, media_parameters = self._read_media_inputs()
 
         # stream
         stream = pb_utils.get_input_tensor_by_name(self.triton_request, "stream")
@@ -212,12 +243,6 @@ class GenerateRequest(RequestBase):
             additional_outputs,
         )
 
-    def _optional_tensor_values(self, name: str):
-        tensor = pb_utils.get_input_tensor_by_name(self.triton_request, name)
-        if tensor is None:
-            return []
-        return tensor.as_numpy().reshape(-1).tolist()
-
     async def execute(self):
         (
             prompt,
@@ -247,14 +272,13 @@ class GenerateRequest(RequestBase):
 
         preprocessing_started_at = time.monotonic()
         try:
-            async with _get_media_preprocess_semaphore():
-                prompt = await asyncio.to_thread(
-                    build_multimodal_prompt,
-                    prompt,
-                    parameters=media_parameters,
-                    with_origins=True,
-                    **media_values,
-                )
+            prompt = await run_media_preprocessing(
+                build_multimodal_prompt,
+                prompt,
+                parameters=media_parameters,
+                with_origins=True,
+                **media_values,
+            )
         except Exception as exc:
             log_event(
                 self.logger,
@@ -562,9 +586,17 @@ class EmbedRequest(RequestBase):
         lora_repository: Optional[Dict[str, str]] = None,
         supported_loras: Optional[List[str]] = None,
         prompt_preparer: Callable | None = None,
+        engine_config=None,
+        before_submit: Callable | None = None,
     ):
         super().__init__(request, executor_callback, output_dtype, logger, model_name)
         self.prompt_preparer = prompt_preparer
+        self.engine_config = engine_config
+        self.before_submit = before_submit
+        self.pooling_task = None
+        self.pooling_max_values = 4_000_000
+        self.pooling_tensor_output = False
+        self.unpack_pooling = None
         self.lora_repository = lora_repository or {}
         self.supported_loras = supported_loras or []
         self.pooling_model_metadata = pooling_model_metadata or PoolingModelMetadata()
@@ -630,21 +662,38 @@ class EmbedRequest(RequestBase):
             model=self.model_name,
             request_id=self.request_id,
             engine_request_id=self.id,
-            task=self.output_spec.task,
+            task=self.pooling_task or self.output_spec.task,
         )
+        built = BuiltMediaPrompt(prompt, {})
+        media_values, media_parameters = self._read_media_inputs()
+        if any(media_values.values()):
+            if not isinstance(prompt, str):
+                raise ValueError("Pooling media requires a rendered text prompt")
+            if self.pooling_task is None and self.output_spec.task != "embed":
+                raise ValueError("Embedding media requires dense output")
+            if media_values["audio_values"] or media_values["pdf_values"]:
+                raise ValueError("Embedding media supports images and video")
+            built = await run_media_preprocessing(
+                build_multimodal_prompt, prompt, parameters=media_parameters,
+                with_origins=True, **media_values,
+            )
         # vLLM >= 0.30 expects rendered EngineInput for pooling as for generation.
-        # Older engines have no native preparer and keep their original prompt.
         if self.prompt_preparer is not None:
-            prepared = await self.prompt_preparer(BuiltMediaPrompt(prompt, {}))
+            prepared = await self.prompt_preparer(built)
             prompt = prepared.prompt
+        else:
+            prompt = built.prompt
+        if self.before_submit is not None:
+            await self.before_submit()
         response_iterator = self.executor_callback(
             prompt, pooling_params, self.id, lora_request=self.lora_request
         )
 
         status = "completed"
         try:
-            async for response in response_iterator:
-                yield response
+            async with aclosing(response_iterator) as results:
+                async for response in results:
+                    yield response
         except asyncio.CancelledError:
             status = "cancelled"
             raise
@@ -657,7 +706,7 @@ class EmbedRequest(RequestBase):
                 model=self.model_name,
                 request_id=self.request_id,
                 engine_request_id=self.id,
-                task=self.output_spec.task,
+                task=self.pooling_task or self.output_spec.task,
                 error_type=type(exc).__name__,
                 error=str(exc),
             )
@@ -676,33 +725,65 @@ class EmbedRequest(RequestBase):
                 model=self.model_name,
                 request_id=self.request_id,
                 engine_request_id=self.id,
-                task=self.output_spec.task,
+                task=self.pooling_task or self.output_spec.task,
                 status=status,
                 duration_ms=round((time.monotonic() - started_at) * 1000, 3),
             )
 
     def _to_pooling_params(self, embedding_request: dict):
-        self.output_spec = parse_embedding_output_spec(embedding_request)
-        return PoolingParams(**build_pooling_params_kwargs(self.output_spec))
+        self.pooling_task = requested_pooling_task(embedding_request)
+        self.pooling_tensor_output = embedding_request.get("pooling_tensor_output", False)
+        if type(self.pooling_tensor_output) is not bool or (self.pooling_tensor_output and self.pooling_task is None):
+            raise ValueError("Tensor outputs require an explicit pooling task")
+        if self.pooling_task is None:
+            self.output_spec = parse_embedding_output_spec(embedding_request)
+            return PoolingParams(**build_pooling_params_kwargs(self.output_spec))
+
+        limit = embedding_request.get("pooling_max_values", self.pooling_max_values)
+        if type(limit) is not int or not 1 <= limit <= 4_000_000:
+            raise ValueError("Invalid pooling output value limit")
+        self.pooling_max_values = limit
+
+        adapter = embedding_request.get("pooling_adapter", "native")
+        params = PoolingParams(task=native_pooling_task(embedding_request))
+        if adapter == "frida":
+            params, self.unpack_pooling = prepare_frida_pooling(self.engine_config, self.pooling_task, params)
+        elif adapter != "native" or self.pooling_task == "plugin":
+            raise ValueError("Pooling task requires a configured runtime adapter")
+        return params
 
     def create_response(self, request_output: PoolingRequestOutput):
         output_tensors = []
-        data = request_output.outputs.data.detach().float().cpu().reshape(-1)
-        output_payload = serialize_pooling_output(
-            data.tolist(),
-            request_output.prompt_token_ids,
-            self.output_spec,
-            self.pooling_model_metadata,
-        )
-        output_tensors.append(
-            pb_utils.Tensor(
-                "text_output",
-                np.asarray(
-                    [json.dumps(output_payload, ensure_ascii=False)],
-                    dtype=self.output_dtype,
-                ),
+        data = request_output.outputs.data
+        if self.pooling_task is not None:
+            heads = ranked_pooling_heads(
+                data, self.pooling_task, self.pooling_max_values, self.unpack_pooling,
             )
-        )
+            if self.pooling_tensor_output:
+                for name, head in heads.items():
+                    array = np.ascontiguousarray(head.detach().float().cpu().numpy())
+                    output_tensors.append(pb_utils.Tensor(POOLING_TENSOR_OUTPUTS[name], array))
+            else:
+                output_payload = {name: head.detach().float().cpu().tolist() for name, head in heads.items()}
+                if self.pooling_task != "plugin":
+                    output_payload = next(iter(output_payload.values()))
+        else:
+            output_payload = serialize_pooling_output(
+                data.detach().float().cpu().reshape(-1).tolist(),
+                request_output.prompt_token_ids,
+                self.output_spec,
+                self.pooling_model_metadata,
+            )
+        if not self.pooling_tensor_output:
+            output_tensors.append(
+                pb_utils.Tensor(
+                    "text_output",
+                    np.asarray(
+                        [json.dumps(output_payload, ensure_ascii=False, allow_nan=self.pooling_task is None)],
+                        dtype=self.output_dtype,
+                    ),
+                )
+            )
 
         # num_input_tokens
         if self.additional_outputs["return_num_input_tokens"]:

@@ -7,7 +7,9 @@ import asyncio
 import base64
 from collections import OrderedDict
 import hashlib
+import io
 import math
+import os
 import tempfile
 import threading
 import time
@@ -15,9 +17,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-import anyio
-
-from .cpu_work import run_cpu
+from .batch import run_bounded_batch
+from .cpu_work import checkpoint, run_cpu
 from .media_preprocessing import (
     VisualItem,
     VllmMediaProcessingError,
@@ -27,13 +28,15 @@ from .media_preprocessing import (
     _extract_pdf_text_pages,
     _image_payload_to_item,
     _materialize_payload,
+    _media_suffix,
+    _positive_int,
     _render_pdf_pages,
     _transcribe_audio,
     load_vllm_media_settings,
     select_video_frame_indices,
 )
 from .generation_telemetry import visual_usage_scope
-from .multimodal import MediaPayload, MediaPayloads
+from .multimodal import MediaPayload, MediaPayloads, encode_media_payload
 from .observability import log_event
 from .metrics import PDF_EMBEDDING_CACHE
 from .settings import logger
@@ -78,73 +81,110 @@ def requires_gateway_media_preprocessing(
     return False
 
 
-async def materialize_native_remote_media(
-    model_path: Path,
-    media: Any,
-) -> Any:
-    remote_count = sum(
-        payload.data.startswith(("http://", "https://"))
-        for payloads in (media.images, media.videos, media.audios, media.pdfs)
-        for payload in payloads
-    )
-    if not remote_count:
-        return media
-
+async def materialize_native_remote_media(model_path: Path, media: MediaPayloads) -> MediaPayloads:
     started_at = time.monotonic()
-    settings = load_vllm_media_settings(model_path)
-    temp_parent = settings.temp_dir
-    if temp_parent is not None:
-        temp_parent.mkdir(parents=True, exist_ok=True)
-
-    with tempfile.TemporaryDirectory(
-        prefix="triton-native-media-",
-        dir=str(temp_parent) if temp_parent else None,
-    ) as directory:
-        work_dir = Path(directory)
-        materialized = {}
-        for media_type, payloads in (
-            ("image", media.images),
-            ("video", media.videos),
-            ("audio", media.audios),
-            ("pdf", media.pdfs),
-        ):
-            updated = []
-            for index, payload in enumerate(payloads, start=1):
-                if not payload.data.startswith(("http://", "https://")):
-                    updated.append(payload)
-                    continue
-                path = await asyncio.to_thread(
-                    _materialize_payload,
-                    payload,
-                    media_type,
-                    work_dir,
-                    index,
-                    settings,
-                )
-                media_format = payload.format or path.suffix.lstrip(".") or None
-                encoded = await asyncio.to_thread(_path_as_base64, path)
-                updated.append(
-                    replace(
-                        payload,
-                        data=encoded,
-                        format=media_format,
-                    )
-                )
-            materialized[f"{media_type}s"] = updated
-
-    result = replace(media, **materialized)
-    log_event(
-        logger,
-        "media.remote_materialized",
-        "Remote media materialized",
-        media_count=remote_count,
-        duration_ms=round((time.monotonic() - started_at) * 1000, 3),
-    )
+    result, remote_count = await run_cpu(_materialize_native_media, model_path, media)
+    if remote_count:
+        log_event(
+            logger,
+            "media.remote_materialized",
+            "Remote media materialized",
+            media_count=remote_count,
+            duration_ms=round((time.monotonic() - started_at) * 1000, 3),
+        )
     return result
 
 
+def _media_request_limit_error(max_wire_bytes: int) -> VllmMediaProcessingError:
+    return VllmMediaProcessingError(f"Encoded media request exceeds {max_wire_bytes} bytes", 413)
+
+
+def _materialize_native_media(model_path: Path, media: MediaPayloads) -> tuple[MediaPayloads, int]:
+    max_wire_bytes = _positive_int(os.environ.get("VLLM_MULTIMODAL_MAX_REQUEST_BYTES"), 768 * 1024 * 1024)
+    remaining = max_wire_bytes
+    groups = {}
+    remote_count = 0
+    for media_type, payloads in (
+        ("image", media.images),
+        ("video", media.videos),
+        ("audio", media.audios),
+        ("pdf", media.pdfs),
+    ):
+        items = []
+        for payload in payloads:
+            checkpoint()
+            is_remote = payload.data.startswith(("http://", "https://"))
+            if is_remote:
+                remote_count += 1
+                media_format = payload.format or _media_suffix(media_type, None, payload.data).lstrip(".") or None
+                payload = replace(payload, format=media_format)
+            else:
+                # Normalized inline data already consists of ASCII base64.
+                remaining -= len(payload.data)
+            # Count all envelopes before spending the remaining budget on remote bodies.
+            remaining -= len(encode_media_payload(replace(payload, data="")))
+            if remaining < 0:
+                raise _media_request_limit_error(max_wire_bytes)
+            items.append((payload, is_remote))
+        groups[media_type] = items
+    if not remote_count:
+        return media, 0
+
+    settings = load_vllm_media_settings(model_path)
+    max_item_bytes = min(
+        settings.max_remote_media_bytes,
+        _positive_int(os.environ.get("VLLM_MULTIMODAL_MAX_MEDIA_BYTES"), 256 * 1024 * 1024),
+    )
+    if settings.temp_dir is not None:
+        settings.temp_dir.mkdir(parents=True, exist_ok=True)
+    # The bounded worker owns its temporary directory through cancellation.
+    materialized = {}
+    with tempfile.TemporaryDirectory(prefix="triton-native-media-", dir=settings.temp_dir) as directory:
+        work_dir = Path(directory)
+        for media_type, items in groups.items():
+            updated = []
+            for index, (payload, is_remote) in enumerate(items, start=1):
+                checkpoint()
+                if not is_remote:
+                    updated.append(payload)
+                    continue
+                download_limit = min(max_item_bytes, remaining // 4 * 3)
+                if not download_limit:
+                    raise _media_request_limit_error(max_wire_bytes)
+                try:
+                    path = _materialize_payload(
+                        payload, media_type, work_dir, index,
+                        replace(settings, max_remote_media_bytes=download_limit),
+                    )
+                except VllmMediaProcessingError as exc:
+                    if exc.status_code == 413 and download_limit < max_item_bytes:
+                        raise _media_request_limit_error(max_wire_bytes) from exc
+                    raise
+                try:
+                    size = path.stat().st_size
+                    wire_size = 4 * ((size + 2) // 3)
+                    if size > max_item_bytes:
+                        raise VllmMediaProcessingError(f"Remote media exceeds {max_item_bytes} bytes", 413)
+                    if wire_size > remaining:
+                        raise _media_request_limit_error(max_wire_bytes)
+                    remaining -= wire_size
+                    updated.append(replace(payload, data=_path_as_base64(path)))
+                finally:
+                    path.unlink(missing_ok=True)
+            materialized[f"{media_type}s"] = updated
+    return replace(media, **materialized), remote_count
+
+
 def _path_as_base64(path: Path) -> str:
-    return base64.b64encode(path.read_bytes()).decode("ascii")
+    encoded = io.StringIO()
+    with path.open("rb") as stream:
+        while True:
+            checkpoint()
+            # Multiples of three keep padding confined to the final chunk.
+            chunk = stream.read(3 * 256 * 1024)
+            if not chunk:
+                return encoded.getvalue()
+            encoded.write(base64.b64encode(chunk).decode("ascii"))
 
 
 async def prepare_vllm_media_conversation(
@@ -387,42 +427,12 @@ async def _summarize_visual_items(
         items[start : start + chunk_size]
         for start in range(0, len(items), chunk_size)
     ]
-    semaphore = asyncio.Semaphore(settings.media_map_concurrency)
-
     async def summarize(chunk: list[VisualItem]) -> list[MediaSummary]:
-        async with semaphore:
-            return await _summarize_visual_chunk_adaptive(
-                model_name,
-                tokenizer,
-                chunk,
-                user_request,
-                system_messages,
-                sampling_parameters,
-                settings,
-            )
+        return await _summarize_visual_chunk_adaptive(
+            model_name, tokenizer, chunk, user_request, system_messages, sampling_parameters, settings,
+        )
 
-    tasks = [asyncio.create_task(summarize(chunk)) for chunk in chunks]
-    batch = asyncio.gather(*tasks)
-    try:
-        groups = await asyncio.shield(batch)
-    finally:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        drained = asyncio.gather(*tasks, return_exceptions=True)
-        interrupted = False
-        # Shield cleanup from both AnyIO cancel scopes and repeated task.cancel().
-        # Request accounting must wait for every locally owned transport to close.
-        with anyio.CancelScope(shield=True):
-            while not drained.done():
-                try:
-                    await asyncio.shield(drained)
-                except asyncio.CancelledError:
-                    interrupted = True
-        if batch.done() and not batch.cancelled():
-            batch.exception()
-        if interrupted:
-            raise asyncio.CancelledError()
+    groups = await run_bounded_batch(chunks, summarize, settings.media_map_concurrency)
     return [summary for group in groups for summary in group]
 
 
@@ -555,9 +565,8 @@ async def _summarize_text_chunks(
     if len(chunks) == 1:
         return [MediaSummary(label=source_label, text=chunks[0])]
 
-    semaphore = asyncio.Semaphore(settings.media_map_concurrency)
-
-    async def summarize(index: int, chunk: str) -> MediaSummary:
+    async def summarize(item: tuple[int, str]) -> MediaSummary:
+        index, chunk = item
         instruction = (
             f"User request: {user_request}\n\n"
             f"This is transcript chunk {index}/{len(chunks)} from {source_label}. "
@@ -565,25 +574,15 @@ async def _summarize_text_chunks(
             "Do not add information.\n\n"
             f"{chunk}"
         )
-        async with semaphore:
-            summary = await _generate_text_summary(
-                model_name,
-                tokenizer,
-                instruction,
-                system_messages,
-                sampling_parameters,
-                settings,
-            )
+        summary = await _generate_text_summary(
+            model_name, tokenizer, instruction, system_messages, sampling_parameters, settings,
+        )
         return MediaSummary(
                 label=f"{source_label}, transcript chunk {index}/{len(chunks)}",
                 text=summary,
             )
 
-    return list(
-        await asyncio.gather(
-            *(summarize(index, chunk) for index, chunk in enumerate(chunks, start=1))
-        )
-    )
+    return await run_bounded_batch(list(enumerate(chunks, start=1)), summarize, settings.media_map_concurrency)
 
 
 async def _retrieve_pdf_text_chunks(
@@ -634,18 +633,13 @@ async def _retrieve_pdf_text_chunks(
         return vector
 
     query_vector = await embed(query)
-    semaphore = asyncio.Semaphore(settings.pdf_rag_embedding_concurrency)
-
-    async def score(index: int, summary: MediaSummary):
-        async with semaphore:
-            chunk_vector = await embed(summary.text)
-        return _cosine_similarity(query_vector, chunk_vector), index, summary
-
-    scored = list(
-        await asyncio.gather(
-            *(score(index, summary) for index, summary in enumerate(chunks))
-        )
+    vectors = await run_bounded_batch(
+        [chunk.text for chunk in chunks], embed, settings.pdf_rag_embedding_concurrency,
     )
+    scored = [
+        (_cosine_similarity(query_vector, vector), index, chunk)
+        for index, (chunk, vector) in enumerate(zip(chunks, vectors, strict=True))
+    ]
 
     top_k = min(max(settings.pdf_rag_top_k, 1), len(scored))
     selected = sorted(scored, key=lambda item: item[0], reverse=True)[:top_k]
@@ -792,8 +786,6 @@ async def _reduce_summaries(
             result[start : start + group_size]
             for start in range(0, len(result), group_size)
         ]
-        semaphore = asyncio.Semaphore(settings.media_map_concurrency)
-
         async def reduce_group(group: list[MediaSummary]) -> MediaSummary:
             instruction = (
                 f"User request: {user_request}\n\n"
@@ -803,22 +795,16 @@ async def _reduce_summaries(
                 "help answer the request. Do not add information.\n\n"
                 f"{_format_summaries(group)}"
             )
-            async with semaphore:
-                summary = await _generate_text_summary(
-                    model_name,
-                    tokenizer,
-                    instruction,
-                    system_messages,
-                    sampling_parameters,
-                    settings,
-                )
+            summary = await _generate_text_summary(
+                model_name, tokenizer, instruction, system_messages, sampling_parameters, settings,
+            )
             return MediaSummary(
                     label=document_label if force_single else (
                         f"Reduced notes: {group[0].label} - {group[-1].label}"
                     ),
                     text=summary,
                 )
-        result = list(await asyncio.gather(*(reduce_group(group) for group in groups)))
+        result = await run_bounded_batch(groups, reduce_group, settings.media_map_concurrency)
     return result
 
 

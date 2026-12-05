@@ -109,6 +109,94 @@ async def test_stream_keeps_repeated_wire_deltas_and_metadata_only_final():
 
 
 @run_async
+@pytest.mark.parametrize("transport", ["http", "grpc"])
+@pytest.mark.parametrize("framing,packets", [(None, ["x", "x", "x"]), ("cumulative", ["x", "xx", "xxx"])])
+async def test_text_stream_framing_is_independent_of_metadata(transport, framing, packets):
+    async def handler(request):
+        if request.method == "GET":
+            return httpx.Response(503)
+        events = "".join("data: " + json.dumps({"text_output": text}) + "\n\n" for text in packets)
+        return httpx.Response(200, text=events)
+
+    client = Client([Result(text.encode()) for text in packets], supported=False)
+    kwargs = {"stream_framing": framing} if framing else {}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        with (patch.object(tc, "get_http_client", return_value=http),
+              patch.object(tc, "get_grpc_client", AsyncMock(return_value=client))):
+            # The generated text may legitimately match the original prompt.
+            args = chat_request(), FakeTokenizer(), "x", {"max_tokens": 100}
+            source = (tc.stream_triton_to_openai(*args, **kwargs) if transport == "http"
+                      else tc.stream_triton_multimodal_to_openai(*args, [], **kwargs))
+            payloads = parse_sse([event async for event in source])
+    assert "".join(event["choices"][0]["delta"].get("content", "") for event in payloads) == "xxx"
+    assert payloads[-1]["choices"][0]["finish_reason"] == "stop"
+
+
+@run_async
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/responses"])
+@pytest.mark.parametrize("backend,framing,packets,metadata", [
+    ("vllm_multimodal", None, ["x", "x", "x"], False),
+    (None, "delta", ["x", "x", "x"], False),
+    (None, "cumulative", ["x", "xx", "xxx"], False),
+    (None, None, ["x", "xx", "xxx"], False),
+    (None, None, ["x", "x", "x"], True),
+    (None, "cumulative", ["x", "xx", "xxx"], True),
+])
+async def test_public_streaming_routes_select_model_wire_framing(tmp_path, route, backend, framing, packets, metadata):
+    import gateway.app as gateway_app
+
+    (tmp_path / "model.json").write_text('{"max_model_len":1024}')
+    if framing is not None:
+        (tmp_path / "gateway.json").write_text(json.dumps({"generation": {"stream_framing": framing}}))
+    grpc = Client([Result(text.encode()) for text in packets], supported=False)
+
+    async def handler(request):
+        if request.method == "GET":
+            if not metadata:
+                return httpx.Response(503)
+            return httpx.Response(200, json={
+                "inputs": [{"name": "return_generation_metadata"}],
+                "outputs": [{"name": "generation_metadata"}],
+            })
+        events = [{"text_output": text} for text in packets]
+        if metadata:
+            assert json.loads(request.content)["return_generation_metadata"] is True
+            for count, event in enumerate(events, 1):
+                event["generation_metadata"] = [json.dumps(envelope(count, reason=None, finished=False))]
+            events.append({"text_output": "", "generation_metadata": [json.dumps(envelope(len(packets)))]})
+        events = "".join("data: " + json.dumps(event) + "\n\n" for event in events)
+        return httpx.Response(200, text=events)
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=gateway_app.app), base_url="http://test") as api,
+    ):
+        with (
+            patch.object(gateway_app.registry, "resolve", return_value=tmp_path),
+            patch.object(gateway_app.registry, "validate_route"),
+            patch.object(gateway_app.registry, "get_backend", return_value=backend),
+            patch.object(gateway_app.registry, "get_tokenizer_async", AsyncMock(return_value=(FakeTokenizer(), tmp_path))),
+            patch.object(tc, "get_http_client", return_value=http),
+            patch.object(tc, "get_grpc_client", AsyncMock(return_value=grpc)),
+        ):
+            body = {"model": "framing-fixture", "stream": True}
+            if route == "/v1/responses":
+                body.update(input="hi", max_output_tokens=100)
+            else:
+                body.update(messages=[{"role": "user", "content": "hi"}], max_tokens=100)
+            response = await api.post(route, json=body)
+
+    assert response.status_code == 200
+    payloads = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+    if route == "/v1/responses":
+        assert payloads[-1]["type"] == "response.completed"
+        assert "".join(event["delta"] for event in payloads if event["type"] == "response.output_text.delta") == "xxx"
+    else:
+        assert payloads[-1]["choices"][0]["finish_reason"] == "stop"
+        assert "".join(event["choices"][0]["delta"].get("content", "") for event in payloads) == "xxx"
+
+
+@run_async
 @pytest.mark.parametrize("reason", ["stop", "length"])
 async def test_empty_reasoning_uses_actual_engine_finish(reason):
     client = Client([Result(metadata=envelope(reason=reason))])

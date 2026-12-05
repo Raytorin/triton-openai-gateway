@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Raytorin
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import replace
 import json
 from pathlib import Path
 import tempfile
@@ -8,6 +9,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
+import httpx
 import numpy as np
 
 from gateway.admission import AdmissionLease
@@ -25,8 +27,11 @@ from gateway.reasoning import (
 )
 from gateway.schemas import ChatCompletionRequest
 from gateway.triton_client import (
+    _StreamingReasoning,
+    split_tool_reasoning,
     stream_tool_aware_response,
     stream_triton_multimodal_to_openai,
+    stream_triton_to_openai,
 )
 
 
@@ -262,6 +267,59 @@ class ReasoningPromptAndUsageTests(unittest.TestCase):
 
 
 class ReasoningStreamingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_long_answer_after_prefilled_reasoning_does_not_reparse_prefix(self):
+        request = ChatCompletionRequest(
+            model="model", messages=[{"role": "user", "content": "Question"}], stream=True,
+        )
+        conclusion = "An ordinary sentence about this request. "
+        fragments = ["Inspecting evidence carefully.", "</think>" + conclusion, *([conclusion] * 100)]
+        accumulated = ""
+        snapshots = []
+        for fragment in fragments:
+            accumulated += fragment
+            snapshots.append(accumulated)
+
+        class Result:
+            def __init__(self, text):
+                self.text = text
+
+            def as_numpy(self, name):
+                if name == "text_output":
+                    return np.asarray([self.text.encode("utf-8")], dtype=np.object_)
+                return None
+
+        async def results(*args, **kwargs):
+            # Exercise the legacy cumulative snapshots, including the closing tag.
+            for snapshot in snapshots:
+                yield Result(snapshot)
+
+        def triton_http(http_request):
+            self.assertEqual(http_request.url.path, "/v2/models/model/generate_stream")
+            body = "".join("data: " + json.dumps({"text_output": text}) + "\n\n" for text in snapshots)
+            return httpx.Response(200, text=body)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(triton_http)) as http:
+            for transport in ("http", "grpc"):
+                with (
+                    self.subTest(transport=transport),
+                    patch("gateway.triton_client.get_http_client", return_value=http),
+                    patch("gateway.triton_client.get_grpc_client", AsyncMock(return_value=object())),
+                    patch("gateway.triton_client._supports_generation_metadata", AsyncMock(return_value=False)),
+                    patch("gateway.triton_client._stream_grpc_results", new=results),
+                    patch("gateway.triton_client.split_reasoning_output", wraps=split_reasoning_output) as parse,
+                ):
+                    args = request, FakeTokenizer(), "prompt", {}
+                    settings = reasoning_settings()
+                    options = {"reasoning_settings": settings, "stream_framing": "cumulative"}
+                    stream = (stream_triton_to_openai(*args, **options) if transport == "http"
+                              else stream_triton_multimodal_to_openai(*args, [], **options))
+                    payloads = parse_sse([event async for event in stream])
+                    deltas = [payload["choices"][0]["delta"] for payload in payloads]
+                    self.assertEqual("".join(delta.get("reasoning_content", "") for delta in deltas),
+                                     "Inspecting evidence carefully.")
+                    self.assertEqual("".join(delta.get("content", "") for delta in deltas), conclusion * 101)
+                    self.assertLessEqual(parse.call_count, 3)
+
     async def test_reasoning_precedes_tool_call_in_sse(self):
         request = ChatCompletionRequest(
             model="qwen",
@@ -352,6 +410,7 @@ class ReasoningStreamingTests(unittest.IsolatedAsyncioTestCase):
                     {},
                     [],
                     reasoning_settings=reasoning_settings(),
+                    stream_framing="cumulative",
                 )
             ]
 
@@ -369,6 +428,31 @@ class ReasoningStreamingTests(unittest.IsolatedAsyncioTestCase):
             payloads[-1]["usage"]["completion_tokens_details"]["reasoning_tokens"],
             0,
         )
+
+
+class StreamReasoningSnapshotTests(unittest.TestCase):
+    def test_marker_boundaries_and_snapshot_revisions_match_stateless_parsing(self):
+        ordinary = "An ordinary paragraph with plenty of visible content."
+        samples = [
+            "Initial thoughts.</think>" + ordinary + " More output </thinking>",
+            "<think>Initial thoughts.</think>" + ordinary + "<thinking>More thoughts</thinking>End.",
+            '<think>Example <tool_call>inside reasoning</tool_call></think>' + ordinary,
+            ordinary + '<tool_call>{"query":"literal </think>"}</tool_call>',
+            '  {"query":"literal </think>"}',
+        ]
+        for tools in (False, True):
+            for mode in ("disabled", "separate"):
+                for prefills in (False, True):
+                    settings = replace(reasoning_settings(mode), prefills_thinking=prefills)
+                    oracle = split_tool_reasoning if tools else split_reasoning_output
+                    parser = _StreamingReasoning(settings, structured=False, tools=tools)
+                    for text in samples:
+                        with self.subTest(tools=tools, mode=mode, prefills=prefills, text=text):
+                            # Reusing the parser for a different snapshot also exercises a reset.
+                            for end in range(len(text) + 1):
+                                self.assertEqual(parser.parse(text[:end]), oracle(text[:end], settings))
+                            expected = oracle(text, settings, final=True) if tools else oracle(text, settings)
+                            self.assertEqual(parser.parse(text, final=True), expected)
 
 
 class ReasoningEndpointTests(unittest.IsolatedAsyncioTestCase):

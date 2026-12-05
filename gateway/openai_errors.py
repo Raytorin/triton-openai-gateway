@@ -8,6 +8,7 @@ from fastapi import HTTPException
 _OPENAI_PATHS = frozenset({
     "/v1/chat/completions", "/v1/embeddings", "/v1/models",
     "/v1/responses", "/responses", "/v1/audio/transcriptions",
+    "/v1/pooling", "/v1/systemone",
 })
 
 

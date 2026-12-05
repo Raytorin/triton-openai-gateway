@@ -38,6 +38,13 @@ class GenerationDeadlines:
         self.waiting = False
         self.timeout_reason = None
 
+    def exclude_admission_wait(self, elapsed: float) -> None:
+        """Start the upstream budget after the engine slot has been granted."""
+        self.started_at += elapsed
+        self.total_at += elapsed
+        if self.progress_at is not None:
+            self.progress_at += elapsed
+
     def observe(self, has_text: bool, metadata: GenerationMetadata | None) -> None:
         if metadata is not None:
             if metadata.finished:

@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+import json
 import re
 from typing import Any
 from urllib.parse import urlparse
@@ -23,6 +26,14 @@ class MediaPayload:
     source_kind: str | None = None
 
 
+def encode_media_payload(payload: MediaPayload) -> bytes:
+    return json.dumps({
+        "data": payload.data,
+        "mime_type": payload.mime_type,
+        "format": payload.format,
+    }, ensure_ascii=True).encode("utf-8")
+
+
 @dataclass(frozen=True)
 class MediaPayloads:
     images: list[MediaPayload]
@@ -35,6 +46,30 @@ class MediaPayloads:
     @property
     def has_any(self) -> bool:
         return bool(self.images or self.videos or self.audios or self.pdfs)
+
+
+_attachment_cache: ContextVar[dict[str, tuple[str, str | None, bool]] | None] = ContextVar(
+    "attachment_parse_cache", default=None,
+)
+
+
+@contextmanager
+def media_payload_scope():
+    """Keep validation results only for the lifetime of one request."""
+    if _attachment_cache.get() is not None:
+        yield
+        return
+    token = _attachment_cache.set({})
+    try:
+        yield
+    finally:
+        _attachment_cache.reset(token)
+
+
+def classify_media(conversation: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], MediaPayloads]:
+    with media_payload_scope():
+        classified = reclassify_media_content(conversation)
+        return classified, extract_media_payloads(classified)
 
 
 def normalize_message_content(content: Any) -> str | list[dict[str, Any]]:
@@ -536,26 +571,33 @@ def _extract_base64_payload(value: Any, default_mime_type: str) -> MediaPayload:
     if not isinstance(value, str) or not value.strip():
         raise HTTPException(status_code=400, detail=f"{default_mime_type} payload must be a base64 string")
 
-    payload = value.strip()
-    mime_type = None
-    match = DATA_URL_RE.match(payload)
-    if match:
-        mime_type = _extract_mime_type(payload)
-        payload = match.group("payload").strip()
+    cache = _attachment_cache.get()
+    parsed = cache.get(value) if cache is not None else None
+    if parsed is None:
+        payload = value.strip()
+        mime_type = None
+        match = DATA_URL_RE.match(payload)
+        if match:
+            mime_type = _extract_mime_type(payload)
+            payload = match.group("payload").strip()
+        is_remote = payload.startswith(("http://", "https://"))
+        if not is_remote:
+            payload = "".join(payload.split())
+            try:
+                base64.b64decode(payload, validate=True)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid base64 {default_mime_type} payload") from exc
+        parsed = (payload, mime_type, is_remote)
+        if cache is not None:
+            cache[value] = parsed
 
-    if payload.startswith(("http://", "https://")):
+    payload, mime_type, is_remote = parsed
+    if is_remote:
         return MediaPayload(
             data=payload,
             mime_type=f"{default_mime_type}/remote-url",
             format=_guess_format_from_url(payload),
         )
-
-    payload = "".join(payload.split())
-
-    try:
-        base64.b64decode(payload, validate=True)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid base64 {default_mime_type} payload") from exc
 
     return MediaPayload(
         data=payload,

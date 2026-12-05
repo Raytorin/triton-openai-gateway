@@ -23,12 +23,14 @@ curl -fsS http://127.0.0.1:8080/health
 curl -fsS http://127.0.0.1:8080/ready
 ```
 
-`/health` проверяет процесс FastAPI. `/ready` возвращает успех, только если
-локальный Triton находится в состоянии ready. Если strict readiness Triton
-выключен, отдельная модель всё ещё может загружаться; её состояние нужно
-проверять через repository index.
+`/health` проверяет процесс FastAPI. `/live` проверяет Gateway и доступность
+Triton. Для успешного ответа `/ready` должны быть готовы Triton и все модели из
+`GATEWAY_REQUIRED_MODELS`. Модели также должны быть доступны в локальном реестре
+Gateway. При пустом списке проверяется только Triton. В Helm список задаётся
+через `readinessProbe.requiredModels`. Загрузите модели при старте или через
+путь управления, доступный до готовности pod.
 
-Успешные GET/HEAD проверки `/health` и `/ready` логируются только на DEBUG.
+Успешные GET/HEAD проверки `/health`, `/live` и `/ready` логируются только на DEBUG.
 При стандартном INFO регулярные проверки не засоряют журнал. Ошибки и редиректы
 сохраняют прежние уровни логирования; HTTP-метрики продолжают учитываться.
 
@@ -56,8 +58,9 @@ Triton выводится отдельно. Отсутствие или уста
 начавшийся перезапуск. По умолчанию ожидание длится до 90 секунд. Истечение
 таймаута возвращает ненулевой код и не отменяет уже переданный запрос на перезапуск.
 
-Supervisor и CLI используют общий закрытый служебный каталог — по умолчанию
-`/tmp/triton-gateway-<uid>`. Он должен принадлежать этому пользователю и иметь
+Supervisor и CLI используют закрытый служебный каталог. Helm задаёт
+`/var/run/triton-gateway/control` на отдельном томе pod. Путь по умолчанию вне
+Helm — `/tmp/triton-gateway-<uid>`. Каталог должен принадлежать этому пользователю и иметь
 права `0700`. При изменении `GATEWAY_RUN_DIR` задайте одинаковое значение для обоих.
 Команда появляется после пересборки образа; в существующие образы она
 автоматически не добавляется. См. [параметры watchdog](configuration.ru.md#watchdog-gateway).
@@ -207,18 +210,20 @@ gateway:
     generationTelemetry: true
     otel:
       enabled: true
-      endpoint: http://otel-collector.observability.svc:4318/v1/traces
+      endpoint: http://collector.example.com:4318/v1/traces
       sampleRatio: "0.05"
       serviceName: triton-openai-gateway
 
 triton:
   tracing:
     enabled: true
-    endpoint: http://otel-collector.observability.svc:4318/v1/traces
+    endpoint: http://collector.example.com:4318/v1/traces
     level: TIMESTAMPS
     rate: 0
     count: -1
 ```
+
+Укажите адрес своего OpenTelemetry Collector в обеих настройках.
 
 Gateway передаёт W3C `traceparent` в Triton. При `rate: 0` Triton трассирует
 только запросы, выбранные sampler gateway: оба span остаются в одной trace, без

@@ -20,6 +20,8 @@ DEFAULT_CHAT_STOP_SEQUENCES = [
 ]
 THINK_OPEN_TAGS = ("<think>", "<thinking>")
 THINK_CLOSE_TAGS = ("</think>", "</thinking>")
+_THINK_TAGS = (*THINK_OPEN_TAGS, *THINK_CLOSE_TAGS)
+_THINK_TAG_OVERLAP = max(map(len, _THINK_TAGS)) - 1
 CHAT_ROLE_MARKER_RE = re.compile(
     r"^[ \t]*\[?[ \t]*(?:user|assistant|asistant|system)[ \t]*\]?[ \t]*:?[ \t]*\n",
     re.IGNORECASE | re.MULTILINE,
@@ -50,8 +52,8 @@ def _looks_like_reasoning(text: str) -> bool:
     return bool(REASONING_CUE_RE.search(text[:500]))
 
 
-def _contains_thinking_tag(text: str) -> bool:
-    return any(tag in text for tag in (*THINK_OPEN_TAGS, *THINK_CLOSE_TAGS))
+def _contains_thinking_tag(text: str, start: int = 0) -> bool:
+    return any(text.find(tag, start) >= 0 for tag in _THINK_TAGS)
 
 
 def _find_first_tag(text: str, tags: tuple[str, ...], start: int = 0) -> tuple[int, str]:
@@ -111,10 +113,11 @@ _NEWLINE_RE = re.compile(r"\n")
 
 
 def _trim_repeated_completion(text: str, state: StreamingSanitizer | None = None) -> tuple[str, bool]:
-    normalized = text.rstrip()
+    normalized = text if state is not None else text.rstrip()
+    end = state.nonspace_end(text) if state is not None else len(normalized)
     start = state.repeat_start if state is not None else 0
-    next_start = len(normalized)
-    for match in _PARAGRAPH_RE.finditer(normalized, start):
+    next_start = end
+    for match in _PARAGRAPH_RE.finditer(normalized, start, end):
         # Compare offsets and at most 96 characters. Slicing both the entire
         # head and tail at every paragraph makes one scan quadratic.
         head_end = match.start()
@@ -122,9 +125,9 @@ def _trim_repeated_completion(text: str, state: StreamingSanitizer | None = None
             head_end -= 1
         if head_end < 80:
             continue
-        tail_match = _NONSPACE_RE.search(normalized, match.end())
-        tail_start = tail_match.start() if tail_match else len(normalized)
-        tail_length = len(normalized) - tail_start
+        tail_match = _NONSPACE_RE.search(normalized, match.end(), end)
+        tail_start = tail_match.start() if tail_match else end
+        tail_length = end - tail_start
         if tail_length < 32:
             next_start = min(next_start, match.start())
             continue
@@ -143,7 +146,13 @@ class StreamingSanitizer:
     If either revises the visible prefix, all scan cursors reset automatically.
     """
     def __init__(self):
+        self.source = ""
+        self.has_thinking_tags = False
+        self.reset_visible()
+
+    def reset_visible(self) -> None:
         self.previous = ""
+        self.visible_nonspace_end = 0
         self.repeat_start = 0
         self.line_start = 0
         self.previous_line_start = 0
@@ -154,7 +163,24 @@ class StreamingSanitizer:
 
     def prepare(self, text: str) -> None:
         if not text.startswith(self.previous):
-            self.__init__()
+            self.reset_visible()
+
+    def thinking_tags(self, text: str) -> bool:
+        if not text.startswith(self.source):
+            self.source = ""
+            self.has_thinking_tags = False
+        if not self.has_thinking_tags:
+            start = max(0, len(self.source) - _THINK_TAG_OVERLAP)
+            self.has_thinking_tags = _contains_thinking_tag(text, start)
+        self.source = text
+        return self.has_thinking_tags
+
+    def nonspace_end(self, text: str) -> int:
+        old_length = len(self.previous)
+        length = len(text[old_length:].rstrip())
+        if length:
+            self.visible_nonspace_end = old_length + length
+        return self.visible_nonspace_end
 
     def marker_index(self, text: str) -> int | None:
         old_length = len(self.previous)
@@ -207,11 +233,14 @@ def _find_chat_marker_index(text: str) -> int | None:
 
 
 def sanitize_generated_text(text: str, *, streaming: bool = False, _state: StreamingSanitizer | None = None) -> tuple[str, bool]:
-    if streaming and not _contains_thinking_tag(text):
-        if _looks_like_reasoning(text):
-            return "", False
-
-    text, stopped_at_thinking = _remove_thinking_blocks(text)
+    has_thinking_tags = (
+        _contains_thinking_tag(text) if _state is None else _state.thinking_tags(text)
+    )
+    if streaming and not has_thinking_tags and _looks_like_reasoning(text):
+        return "", False
+    stopped_at_thinking = False
+    if has_thinking_tags:
+        text, stopped_at_thinking = _remove_thinking_blocks(text)
     text = _strip_leading_role_noise(text)
     if _state is not None:
         _state.prepare(text)

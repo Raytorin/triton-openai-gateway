@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Raytorin
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 from asyncio import CancelledError
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
@@ -92,6 +93,8 @@ def test_transcribe_forwards_language_prompt_sampling_and_chunk_settings(monkeyp
             assert chunk_length_s == 30
             assert stride_length_s == 5
             assert return_timestamps is False
+            cancel_between_tokens, = generate_kwargs.pop("stopping_criteria")
+            assert cancel_between_tokens(None, None) is False
             assert generate_kwargs == {
                 "task": "transcribe", "temperature": 0.3, "do_sample": True, "language": "en", "prompt_ids": "on ASR device",
             }
@@ -296,6 +299,45 @@ def test_cancelled_audio_decode_stops_between_frames_before_loading_the_model(mo
 
     with pytest.raises(CancelledError):
         asr.transcribe(wav(), model, language=None, prompt=None, temperature=0.0, timestamps=None)
+
+
+def test_cancelling_plain_whisper_stops_at_next_decoder_step(monkeypatch, model):
+    from gateway.cpu_work import run_cpu
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        generating = asyncio.Event()
+        resume = Event()
+        decoder_steps = []
+
+        class Whisper:
+            type = "seq2seq_whisper"
+            generation_config = SimpleNamespace(is_multilingual=False)
+
+            def __call__(self, audio, *, generate_kwargs, **_options):
+                loop.call_soon_threadsafe(generating.set)
+                assert resume.wait(2)
+                for token in range(5):
+                    for criterion in generate_kwargs.get("stopping_criteria", ()):
+                        criterion(None, None)
+                    decoder_steps.append(token)
+                return {"text": "A transcript"}
+
+        monkeypatch.setattr(asr, "get_asr_pipeline", lambda *_: Whisper())
+        task = asyncio.create_task(run_cpu(
+            asr.transcribe, wav(), model, language=None, prompt=None, temperature=0.0, timestamps=None,
+        ))
+        try:
+            await asyncio.wait_for(generating.wait(), 1)
+            task.cancel()
+            await asyncio.sleep(0)
+        finally:
+            resume.set()
+        with pytest.raises(CancelledError):
+            await asyncio.wait_for(task, 1)
+        assert not decoder_steps
+
+    asyncio.run(exercise())
 
 
 def test_chat_waits_for_transcriptions_using_same_model_pipeline(monkeypatch, model):

@@ -10,6 +10,7 @@ from io import BytesIO
 import threading
 from typing import TYPE_CHECKING, Any, BinaryIO, Iterator
 
+from .audio_models import MAX_AUDIO_DURATION_SECONDS
 from .cpu_work import checkpoint
 from .settings import logger
 from .whisper_generation import Timestamp, TimestampMode, TranscriptionSegment, transcribe_timed
@@ -20,7 +21,6 @@ if TYPE_CHECKING:
     from .audio_models import AudioTranscriptionModel
 
 
-MAX_AUDIO_DURATION_SECONDS = 3600
 AUDIO_SAMPLE_RATE = 16000
 _AUDIO_DEMUXERS = "aac,flac,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,mp3,mpeg,mpegts,ogg,wav"
 _asr_pipelines: dict[tuple[str, str], Any] = {}
@@ -130,6 +130,11 @@ def decode_audio(audio_file: BinaryIO, *, max_samples: int | None = None) -> np.
     return np.frombuffer(samples.getbuffer(), dtype=np.float32)
 
 
+def checkpoint_asr_generation(_input_ids, _scores, **_kwargs) -> bool:
+    checkpoint()
+    return False
+
+
 def transcribe(
     audio_file: BinaryIO,
     model: AudioTranscriptionModel,
@@ -194,6 +199,7 @@ def _run_whisper(
             return Transcript(timed.text, duration, timed.language, chunks or (), segments, words)
 
         checkpoint()
+        generate_kwargs["stopping_criteria"] = [checkpoint_asr_generation]
         result = pipeline(
             audio,
             chunk_length_s=model.chunk_length_s,

@@ -245,8 +245,10 @@ embeddings и rerank находятся в [примерах API](examples/REQUE
 | `POST /v1/responses`, `POST /responses` | Responses без хранения, JSON/SSE и история на стороне клиента |
 | `POST /v1/chat/completions` | Чат, tools и мультимодальные запросы |
 | `POST /v1/audio/transcriptions` | Распознавание речи из загруженного файла |
-| `POST /v1/embeddings` | Текстовые embeddings |
+| `POST /v1/embeddings` | Dense-эмбеддинги текста, изображений и видео для настроенных моделей |
 | `POST /v1/hybrid_embeddings` | Dense и лексические sparse embeddings BGE-M3 |
+| `POST /v1/pooling` | Плотные и токенные векторы для настроенных pooling-моделей |
+| `POST /v1/systemone` | [Структурированные решения](docs/systemone.md) для настроенных моделей |
 | `POST /rerank`, `/v1/rerank`, `/v2/rerank` | Reranking документов |
 
 OpenAI-совместимые маршруты возвращают ошибки в полях `error.message`,
@@ -260,9 +262,9 @@ Raw Triton HTTP, gRPC и metrics остаются доступными на по
 ### Транскрипция аудио
 
 Задайте переменную `GATEWAY_AUDIO_TRANSCRIPTION_MODELS` в окружении gateway.
-Поддерживаются модели Whisper в формате Transformers. В Helm переменную
-можно передать через `gateway.extraEnv`. Пример для Whisper Large, если
-веса доступны по пути `/models/whisper-large`.
+В Helm её можно передать через `gateway.extraEnv`. По умолчанию используется
+бэкенд `whisper` для моделей в формате Transformers. Пример для Whisper Large,
+если веса доступны по пути `/models/whisper-large`.
 
 ```json
 {"openai/whisper-large":{"model":"/models/whisper-large","device":"-1"}}
@@ -279,7 +281,8 @@ curl http://localhost:8080/v1/audio/transcriptions \
   -F 'file=@sample.wav'
 ```
 
-Файл передаётся через multipart. Лимиты — 25 МиБ на файл и час аудио.
+Файл передаётся через multipart. Лимит на файл — 25 МиБ. Для Whisper лимит
+длительности — один час аудио.
 Можно указать язык через `language`, подсказку через `prompt` и температуру
 через `temperature`. Подсказка может содержать до 224 токенов Whisper.
 По умолчанию ответ содержит текст в поле `text`. Через `response_format`
@@ -290,6 +293,22 @@ curl http://localhost:8080/v1/audio/transcriptions \
 Для ответов с таймкодами используется разбиение аудио самой моделью Whisper.
 Параметры профиля `chunk_length_s` и `stride_length_s` управляют транскрипцией
 без таймкодов.
+
+Для ASR-ансамбля, загруженного в Triton, укажите `backend: triton_asr`.
+Поле `model` задаёт имя ансамбля в Triton, а `max_duration_seconds` — лимит
+длительности после декодирования. Пример для экспортированного GigaAM v3 E2E
+RNNT. [Инструкция разработчиков GigaAM](https://github.com/salute-developers/GigaAM/blob/7447938d791c4f3e643386ee22c33777004293a5/triton_scripts/README.md)
+
+```json
+{"gigaam-v3":{"backend":"triton_asr","model":"gigaam_rnnt_onnx","max_duration_seconds":25,"language":"ru"}}
+```
+
+Ансамбль принимает одноканальное аудио 16 кГц через одномерный тензор
+`audio_batch` (FP32) и число отсчётов через одномерный `audio_lengths` (INT64).
+Каждому файлу соответствует одна строка UTF-8 в `texts` (BYTES). Доступны
+форматы `json` и `text`. Поле `language` в профиле позволяет указать в запросе
+этот язык. Для таймкодов, подсказок, ненулевой `temperature` и записей длиннее
+настроенного лимита gateway возвращает HTTP 400.
 
 ## Документация
 

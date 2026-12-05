@@ -85,9 +85,16 @@ def test_cancelled_backend_request_aborts_stalled_engine(cancellation_case, stre
     assert model._ongoing_request_count == 0
 
 
-def test_cancelled_during_preparation_does_not_submit_to_engine(backend, cancellation_case, monkeypatch):
+@pytest.mark.parametrize("task_name", ["generate", "token_embed"])
+def test_cancelled_during_preparation_does_not_submit_to_engine(backend, cancellation_case, monkeypatch, task_name):
     model, sender, state, responses, final = cancellation_case
-    request = TritonRequest(text_input=b"prompt", stream=True)
+    if task_name == "generate":
+        request = TritonRequest(text_input=b"prompt", stream=True)
+    else:
+        monkeypatch.setattr(backend.request, "PoolingParams", SimpleNamespace)
+        model.supported_tasks = {"token_embed"}
+        model.pooling_model_metadata = None
+        request = TritonRequest(embedding_request=b'{"input":"prompt","pooling_task":"token_embed"}')
     request.get_response_sender = lambda: sender
 
     async def run():
@@ -101,15 +108,102 @@ def test_cancelled_during_preparation_does_not_submit_to_engine(backend, cancell
 
         monkeypatch.setattr(backend.model, "make_prompt_preparer", lambda _engine: prepare)
         model._llm_engine.generate = AsyncMock()
+        model._llm_engine.encode = AsyncMock()
         task = asyncio.create_task(model._infer(request))
-        await asyncio.wait_for(preparing.wait(), 1)
-        state.cancelled = True
-        prepared.set()
-        await asyncio.wait_for(task, 1)
+        try:
+            await asyncio.wait_for(preparing.wait(), 1)
+            state.cancelled = True
+            await asyncio.wait_for(asyncio.shield(task), 0.3)
+        finally:
+            prepared.set()
+            await task
+
+    asyncio.run(run())
+    model._llm_engine.generate.assert_not_called()
+    model._llm_engine.encode.assert_not_called()
+    model._llm_engine.abort.assert_not_awaited()
+    [(response, flags)] = responses
+    assert flags == final and response.error.message == "Request was cancelled"
+    assert model._ongoing_request_count == 0
+
+
+def test_cancelled_media_decode_keeps_preprocessing_slot_until_worker_finishes(backend, cancellation_case, monkeypatch):
+    model, sender, state, responses, final = cancellation_case
+    request = TritonRequest(text_input=b"prompt", stream=True, image=b"fixture")
+    request.get_response_sender = lambda: sender
+
+    async def run():
+        semaphore = asyncio.Semaphore(1)
+        monkeypatch.setattr(backend.request, "_media_preprocess_semaphore", semaphore)
+        loop = asyncio.get_running_loop()
+        decoding, cancellation_seen = asyncio.Event(), asyncio.Event()
+        finish_decoding = threading.Event()
+
+        def decode(*_args, **_kwargs):
+            loop.call_soon_threadsafe(decoding.set)
+            assert finish_decoding.wait(2)
+            return "prompt"
+
+        def cancelled():
+            if state.cancelled:
+                loop.call_soon_threadsafe(cancellation_seen.set)
+            return state.cancelled
+
+        sender.is_cancelled = cancelled
+        monkeypatch.setattr(backend.request, "build_multimodal_prompt", decode)
+        model._llm_engine.generate = AsyncMock()
+        task = asyncio.create_task(model._infer(request))
+        try:
+            await asyncio.wait_for(decoding.wait(), 1)
+            state.cancelled = True
+            await asyncio.wait_for(cancellation_seen.wait(), 0.3)
+            await asyncio.sleep(0.03)
+            assert semaphore.locked() and not task.done()
+        finally:
+            finish_decoding.set()
+            await asyncio.wait_for(task, 1)
+        assert not semaphore.locked()
 
     asyncio.run(run())
     model._llm_engine.generate.assert_not_called()
     model._llm_engine.abort.assert_not_awaited()
+    assert [flags for _, flags in responses] == [final]
+
+
+def test_cancelled_pooling_aborts_while_waiting_for_the_only_output(backend, cancellation_case, monkeypatch):
+    model, sender, state, responses, final = cancellation_case
+    monkeypatch.setattr(backend.request, "PoolingParams", SimpleNamespace)
+    model.supported_tasks = {"token_embed"}
+    model.pooling_model_metadata = None
+    request = TritonRequest(embedding_request=b'{"input":"prompt","pooling_task":"token_embed"}')
+    request.get_response_sender = lambda: sender
+
+    async def run():
+        waiting = asyncio.Event()
+        resume = asyncio.Event()
+        closed = asyncio.Event()
+
+        async def encode(*args, **kwargs):
+            try:
+                waiting.set()
+                await resume.wait()
+                yield SimpleNamespace(finished=True)
+            finally:
+                closed.set()
+
+        model._llm_engine.encode = encode
+        task = asyncio.create_task(model._infer(request))
+        try:
+            await asyncio.wait_for(waiting.wait(), 1)
+            state.cancelled = True
+            await asyncio.wait_for(asyncio.shield(task), 0.3)
+            assert closed.is_set()
+        finally:
+            resume.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+    model._llm_engine.abort.assert_awaited_once_with("metadata-request:engine-id")
     [(response, flags)] = responses
     assert flags == final and response.error.message == "Request was cancelled"
     assert model._ongoing_request_count == 0
@@ -159,6 +253,7 @@ def test_slow_cancellation_check_never_blocks_the_loop_or_outlives_final(cancell
     async def run():
         loop = asyncio.get_running_loop()
         checking = asyncio.Event()
+        engine_waiting = threading.Event()
         finish = asyncio.Event()
         output_ready = asyncio.Event()
         release_check = threading.Event()
@@ -168,7 +263,7 @@ def test_slow_cancellation_check_never_blocks_the_loop_or_outlives_final(cancell
 
         def check_cancelled():
             check_threads.append(threading.get_ident())
-            if len(check_threads) == 2:
+            if engine_waiting.is_set():
                 loop.call_soon_threadsafe(checking.set)
                 release_check.wait(0.5)
                 check_completed.set()
@@ -180,6 +275,7 @@ def test_slow_cancellation_check_never_blocks_the_loop_or_outlives_final(cancell
             send(response, flags)
 
         async def generate(*args, **kwargs):
+            engine_waiting.set()
             await finish.wait()
             output_ready.set()
             yield engine_output(completion("A", [10], finish_reason="stop"), finished=True)

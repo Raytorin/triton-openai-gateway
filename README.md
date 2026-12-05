@@ -244,8 +244,10 @@ embeddings, and reranking are in
 | `POST /v1/responses`, `POST /responses` | Stateless Responses with JSON/SSE and client-managed history |
 | `POST /v1/chat/completions` | Chat, tools, and multimodal requests |
 | `POST /v1/audio/transcriptions` | Transcription of uploaded audio using a configured ASR model |
-| `POST /v1/embeddings` | Text embeddings |
+| `POST /v1/embeddings` | Dense embeddings with optional image or video inputs |
 | `POST /v1/hybrid_embeddings` | BGE-M3 dense and lexical sparse embeddings |
+| `POST /v1/pooling` | Dense and token-level vectors for configured pooling models |
+| `POST /v1/systemone` | [Structured decisions](docs/systemone.md) from configured models |
 | `POST /rerank`, `/v1/rerank`, `/v2/rerank` | Document reranking |
 
 The OpenAI-compatible routes return errors as `error.message`, `error.type`,
@@ -257,10 +259,10 @@ and `8002`.
 
 ### Audio transcription
 
-Set `GATEWAY_AUDIO_TRANSCRIPTION_MODELS` in the gateway environment to enable
-one or more Transformers-compatible Whisper checkpoints. With Helm, pass it
-through `gateway.extraEnv`. For
-example, mount Whisper Large at `/models/whisper-large` and use this value:
+Set `GATEWAY_AUDIO_TRANSCRIPTION_MODELS` in the gateway environment to configure
+audio models. With Helm, pass it through `gateway.extraEnv`. The default backend
+is `whisper`. For example, mount a Transformers-compatible Whisper Large checkpoint
+at `/models/whisper-large` and use this value.
 
 ```json
 {"openai/whisper-large":{"model":"/models/whisper-large","device":"-1"}}
@@ -276,15 +278,31 @@ curl http://localhost:8080/v1/audio/transcriptions \
   -F 'file=@sample.wav'
 ```
 
-The endpoint accepts multipart uploads up to 25 MiB and one hour of decoded
-audio. `language`, `prompt` and `temperature` are optional. Prompts accept up
-to 224 Whisper tokens. The default response is `{"text":"..."}`. Use
+The endpoint accepts multipart uploads up to 25 MiB. For Whisper, the duration
+limit is one hour of decoded audio. `language`, `prompt` and `temperature` are
+optional. Prompts accept up to 224 Whisper tokens. The default response is `{"text":"..."}`. Use
 `response_format` for text, verbose JSON, or SRT/VTT subtitles. With
 `verbose_json`, request `word` timestamps, `segment` timestamps, or both
 using `timestamp_granularities[]`. The response includes the audio duration
 in `usage.seconds` and decoding diagnostics for each requested segment.
 Timestamped output uses the checkpoint's native audio windows. The profile's
 `chunk_length_s` and `stride_length_s` control transcription without timestamps.
+
+For an ASR ensemble already served by Triton, use `backend: triton_asr`.
+Set `model` to its Triton model name and set its decoded-audio duration limit
+in seconds. For example, an ensemble exported for GigaAM v3 E2E RNNT can use
+this profile. [Upstream ensemble setup](https://github.com/salute-developers/GigaAM/blob/7447938d791c4f3e643386ee22c33777004293a5/triton_scripts/README.md)
+
+```json
+{"gigaam-v3":{"backend":"triton_asr","model":"gigaam_rnnt_onnx","max_duration_seconds":25,"language":"ru"}}
+```
+
+The ensemble takes mono 16 kHz audio as a rank-one `audio_batch` FP32 tensor,
+sample counts as a rank-one `audio_lengths` INT64 tensor, and returns one UTF-8
+string per clip in `texts` (BYTES). The gateway supports `json` and `text` for
+this backend. An optional profile `language` lets clients specify that fixed
+language. Requests for timestamps, prompts, or a nonzero `temperature` return
+HTTP 400, as do recordings longer than the configured limit.
 
 ## Documentation
 

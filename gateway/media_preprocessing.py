@@ -18,7 +18,8 @@ from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .asr import (
-    AUDIO_SAMPLE_RATE, AudioDurationError, AudioInputError, asr_model_lock, decode_audio, get_asr_pipeline,
+    AUDIO_SAMPLE_RATE, AudioDurationError, AudioInputError, asr_model_lock, checkpoint_asr_generation,
+    decode_audio, get_asr_pipeline,
 )
 from .cpu_work import checkpoint
 from .settings import logger
@@ -544,11 +545,6 @@ def _decode_audio_attachments(
     return decoded
 
 
-def _checkpoint_asr_generation(_input_ids, _scores, **_kwargs) -> bool:
-    checkpoint()
-    return False
-
-
 def _transcribe_audio(audio: np.ndarray, settings: VllmMediaSettings) -> str:
     kwargs = {
         "chunk_length_s": settings.audio_chunk_length_seconds,
@@ -559,7 +555,7 @@ def _transcribe_audio(audio: np.ndarray, settings: VllmMediaSettings) -> str:
         try:
             pipeline = _get_asr_pipeline(settings)
             if getattr(pipeline, "type", None) == "seq2seq_whisper":
-                kwargs["generate_kwargs"] = {"stopping_criteria": [_checkpoint_asr_generation]}
+                kwargs["generate_kwargs"] = {"stopping_criteria": [checkpoint_asr_generation]}
                 result = pipeline(audio_input, **kwargs)
             else:
                 try:
@@ -634,11 +630,13 @@ def _download_remote_media(
                     f"Remote media exceeds {settings.max_remote_media_bytes} bytes",
                     status_code=413,
                 )
+            read_chunk = getattr(response, "read1", response.read)
             while True:
                 checkpoint()
-                chunk = response.read(1024 * 1024)
+                chunk = read_chunk(min(1024 * 1024, settings.max_remote_media_bytes - downloaded + 1))
                 if not chunk:
                     break
+                checkpoint()
                 downloaded += len(chunk)
                 if downloaded > settings.max_remote_media_bytes:
                     raise VllmMediaProcessingError(

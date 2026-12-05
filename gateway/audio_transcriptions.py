@@ -18,7 +18,8 @@ from starlette.requests import ClientDisconnect
 
 from .asr import AudioInputError, AudioOptionError, Transcript, transcribe
 from .audio_models import (
-    AUDIO_TRANSCRIPTIONS_PATH, MAX_AUDIO_FILE_BYTES, AudioModelConfigurationError, load_audio_transcription_models,
+    AUDIO_TRANSCRIPTIONS_PATH, MAX_AUDIO_FILE_BYTES, AudioModelConfigurationError,
+    TritonAudioTranscriptionModel, load_audio_transcription_models,
 )
 from .cpu_work import run_cpu
 from .generation import admission
@@ -26,6 +27,7 @@ from .generation_telemetry import configure_generation_telemetry, get_generation
 from .generation_types import until_disconnected
 from .observability import log_event, set_request_model
 from .settings import logger
+from .triton_asr import transcribe_with_triton
 
 
 router = APIRouter()
@@ -282,13 +284,31 @@ async def _transcribe_form(form: FormData, request: Request):
             param="model", code="model_not_found", status_code=404,
         )
     set_request_model(model)
-    configure_generation_telemetry(route="audio", model=model, backend="transformers")
+    if isinstance(profile, TritonAudioTranscriptionModel):
+        if response_format not in {"json", "text"}:
+            param = TIMESTAMPS_FIELD if form.getlist(TIMESTAMPS_FIELD) else "response_format"
+            raise AudioTranscriptionError(
+                "This transcription model supports only json and text without timestamps.", param=param,
+            )
+        if language is not None and language != profile.language:
+            raise AudioTranscriptionError("This transcription model cannot select that language.", param="language")
+        if prompt:
+            raise AudioTranscriptionError("This transcription model does not support prompts.", param="prompt")
+        if temperature != 0:
+            raise AudioTranscriptionError(
+                "This transcription model does not support temperature changes.", param="temperature",
+            )
+        configure_generation_telemetry(route="audio", model=model, backend=profile.backend, transport="grpc")
+    else:
+        configure_generation_telemetry(route="audio", model=model, backend="transformers")
 
     async def run_transcription():
         lease = await admission.acquire("audio", model, None)
         try:
             if telemetry := get_generation_telemetry():
                 telemetry.admitted(lease.wait_seconds)
+            if isinstance(profile, TritonAudioTranscriptionModel):
+                return await transcribe_with_triton(file.file, profile)
             return await run_cpu(
                 transcribe, file.file, profile, language=language, prompt=prompt,
                 temperature=temperature, timestamps=timestamps,

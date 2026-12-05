@@ -458,7 +458,7 @@ def test_engine_failure_observer_stops_on_model_shutdown(backend, monkeypatch):
 
 
 @pytest.mark.parametrize("loop_closed", [False, True])
-def test_model_starts_recovery_poll_only_with_active_engine_loop(backend, monkeypatch, loop_closed):
+def test_model_starts_recovery_poll_only_with_active_engine_loop(backend, monkeypatch, tmp_path, loop_closed):
     model = backend.model.TritonPythonModel()
     steps = []
     diagnostics = SimpleNamespace(
@@ -473,6 +473,7 @@ def test_model_starts_recovery_poll_only_with_active_engine_loop(backend, monkey
         lambda *_args: {"data_type": "TYPE_STRING"}, raising=False,
     )
     monkeypatch.setattr(backend.model.pb_utils, "triton_string_to_numpy", lambda _: np.object_, raising=False)
+    monkeypatch.setattr(backend.model.pb_utils, "get_model_dir", lambda: str(tmp_path), raising=False)
     monkeypatch.setattr(model, "_init_engine_args", lambda: setattr(
         model, "_aync_engine_args", SimpleNamespace(disable_log_stats=True),
     ))

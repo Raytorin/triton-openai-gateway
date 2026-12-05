@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import HTTPException
 
@@ -20,6 +20,7 @@ class GenerationLimits:
     cap: int
     context_window: int
     source: str
+    stream_framing: Literal["delta", "cumulative"] | None = None
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,9 @@ def load_generation_limits(model_path: Path, *, thinking: bool) -> GenerationLim
     config = _json(model_path / "gateway.json").get("generation", {})
     if not isinstance(config, dict):
         raise HTTPException(500, "generation must be an object")
+    stream_framing = config.get("stream_framing")
+    if "stream_framing" in config and stream_framing not in ("delta", "cumulative"):
+        raise HTTPException(500, "generation.stream_framing must be delta or cumulative")
     global_cap = _env("GATEWAY_MAX_OUTPUT_TOKENS", 32768)
     cap = _positive(config.get("max_output_tokens", global_cap), "max_output_tokens")
     if cap > global_cap:
@@ -101,7 +105,7 @@ def load_generation_limits(model_path: Path, *, thinking: bool) -> GenerationLim
                             "or generation.context_window in gateway.json")
     field = "reasoning_default_output_tokens" if thinking else "default_output_tokens"
     return GenerationLimits(reasoning if thinking else regular, cap, context,
-                            "model" if field in config else "global")
+                            "model" if field in config else "global", stream_framing)
 
 
 def choose_budget(limits: GenerationLimits, requested: int | None, *,
