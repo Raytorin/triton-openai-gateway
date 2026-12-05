@@ -24,7 +24,7 @@ ABI or driver requirements.
 
 ## Build locally
 
-Build from the same gateway `0.7.0` checkout for all three steps. The optional
+Build from the same gateway `0.8.0` checkout for all three steps. The optional
 environment and unified image target `linux/amd64`. Model weights are supplied
 separately.
 
