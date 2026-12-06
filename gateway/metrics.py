@@ -61,6 +61,11 @@ ADMISSION_REJECTED = Counter(
     "Requests rejected before inference.",
     ("scope", "route", "model", "reason"),
 )
+ENGINE_ADMISSION_WORK = Gauge(
+    "triton_gateway_engine_admission_work",
+    "Estimated token or encoded media workload awaiting or holding a Triton engine slot.",
+    ("model", "state", "unit"),
+)
 
 TRITON_REQUESTS = Counter(
     "triton_gateway_triton_requests_total",
@@ -216,6 +221,7 @@ GENERATION_OUTPUT_THROUGHPUT = Histogram(
 
 _KNOWN_PATHS = {
     "/health",
+    "/live",
     "/ready",
     "/metrics",
     "/v1/models",
@@ -227,6 +233,8 @@ _KNOWN_PATHS = {
     "/v2/rerank",
     "/v1/chat/completions",
     "/v1/audio/transcriptions",
+    "/v1/pooling",
+    "/v1/systemone",
     "/v1/responses",
     "/responses",
 }

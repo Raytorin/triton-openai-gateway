@@ -57,6 +57,18 @@ def test_reasoning_and_model_profile(tmp_path):
     assert configured.source == "model"
 
 
+@pytest.mark.parametrize("framing", ["delta", "cumulative"])
+def test_generation_profile_preserves_explicit_stream_framing(tmp_path, framing):
+    assert limits(tmp_path, config={"stream_framing": framing}).stream_framing == framing
+
+
+@pytest.mark.parametrize("value", [None, "auto", {}, 1])
+def test_generation_profile_rejects_invalid_stream_framing(tmp_path, value):
+    with pytest.raises(HTTPException, match="generation.stream_framing") as error:
+        limits(tmp_path, config={"stream_framing": value})
+    assert error.value.status_code == 500
+
+
 def test_runtime_context_required_and_override_cannot_expand(tmp_path):
     with pytest.raises(HTTPException, match="Unknown runtime context"):
         load_generation_limits(tmp_path, thinking=False)

@@ -38,6 +38,8 @@ class StreamingSanitizerTests(unittest.TestCase):
             ('A' * 100 + '\n\n' + 'A' * 40, 'A' * 100, True),
             ('A' * 100 + '\n\n' + 'B' * 100 + '\n\n' + 'A' * 40, 'A' * 100 + '\n\n' + 'B' * 100, True),
             ('Answer text\n' + ' ' * 500 + '\nuser\nextra', 'Answer text', True),
+            ('A' * 100 + '\n\u2003\n' + 'A' * 40, 'A' * 100, True),
+            ('the user asked <thinking>private</thinking>Public', 'the user asked Public', False),
         ]
         for raw, expected, stopped in samples:
             for size in (1, 3, 11, 64):
@@ -54,6 +56,30 @@ class StreamingSanitizerTests(unittest.TestCase):
         stream = sanitizer.StreamingSanitizer()
         stream.sanitize('old answer' * 100)
         self.assertEqual(stream.sanitize('new answer\nuser\nextra'), ('new answer', True))
+
+    def test_long_plain_output_does_not_rescan_thinking_markers(self):
+        from gateway.sanitizer import StreamingSanitizer, THINK_CLOSE_TAGS, THINK_OPEN_TAGS
+
+        tags = {*THINK_OPEN_TAGS, *THINK_CLOSE_TAGS}
+
+        class CountedText(str):
+            scanned = 0
+
+            def __contains__(self, marker):
+                if marker in tags:
+                    type(self).scanned += len(self)
+                return super().__contains__(marker)
+
+            def find(self, marker, start=0, end=None):
+                if marker in tags:
+                    type(self).scanned += (len(self) if end is None else end) - start
+                return super().find(marker, start, len(self) if end is None else end)
+
+        stream = StreamingSanitizer()
+        raw = "alpha zeta gamma " * 2000
+        for end in range(17, len(raw) + 1, 17):
+            self.assertEqual(stream.sanitize(CountedText(raw[:end])), (raw[:end], False))
+        self.assertLess(CountedText.scanned, len(raw) * 8)
 
     def test_many_paragraphs_do_not_copy_the_whole_answer_per_separator(self):
         class CountedText(str):

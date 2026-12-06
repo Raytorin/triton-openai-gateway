@@ -561,6 +561,48 @@ curl -s "$GATEWAY_URL/v1/embeddings" \
   }' | jq
 ```
 
+### Dense embeddings with images or video
+
+Use a verified model such as Qwen3-VL-Embedding with the bundled
+`vllm_multimodal` backend. Configure `runner: "pooling"` and `convert: "embed"`
+in its `model.json`, and allow each input modality in `limit_mm_per_prompt`.
+For Qwen3-VL-Embedding, add this to the model's `gateway.json`:
+
+```json
+{
+  "embeddings": {
+    "multimodal": {
+      "enabled": true,
+      "modalities": ["text", "image", "video"],
+      "default_instruction": "Represent the user's input.",
+      "add_generation_prompt": true
+    }
+  }
+}
+```
+
+Send `messages` instead of `input`. Each request encodes one user message,
+with an optional preceding system instruction. The checkpoint's chat template
+formats the input:
+
+```json
+{
+  "model": "Qwen3-VL-Embedding-2B",
+  "messages": [{
+    "role": "user",
+    "content": [{
+      "type": "image_url",
+      "image_url": {"url": "https://example.com/page.png"}
+    }]
+  }]
+}
+```
+
+For video, use the `video_url` content type and field. You can add a `text`
+part to combine a caption with the media. The response has the same dense
+embedding format as text requests. Send this extension using an HTTP POST
+to `/v1/embeddings`.
+
 ## Hybrid and sparse embeddings
 
 `BAAI/bge-m3` can return a dense vector, lexical sparse weights, or both from
@@ -653,7 +695,7 @@ curl -s "$GATEWAY_URL/v1/rerank" \
 Through an authenticated LiteLLM proxy:
 
 ```bash
-export LITELLM_URL="https://example.local"
+export LITELLM_URL="https://litellm.example.com"
 export LITELLM_TOKEN="sk-..."
 
 curl -s "$LITELLM_URL/v1/rerank" \

@@ -34,14 +34,11 @@ sharedMemory:
   enabled: true
   sizeLimit: 8Gi
 
-# /health keeps the gateway reachable while models load or unload.
-startupProbe:
-  path: /health
-  port: gateway
-
+# Keep these models off the serving endpoints until Triton and Gateway can use them.
 readinessProbe:
-  path: /health
-  port: gateway
+  requiredModels:
+    - chat-model
+    - embedding-model
 
 resources:
   requests:

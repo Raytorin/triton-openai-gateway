@@ -64,7 +64,7 @@ triton:
   httpMaxInputSize: "268435456"
   tracing:
     enabled: false
-    endpoint: http://otel-collector.observability.svc:4318/v1/traces
+    endpoint: ""
     level: TIMESTAMPS
     # 0 traces only requests carrying an OpenTelemetry context.
     rate: 0
@@ -78,10 +78,18 @@ gateway:
   maxRequestBodyBytes: "268435456"
   tokenizerPreload: true
   embeddingMaxConcurrency: "8"
+  embeddingMaxBatchSize: "256"
   admission:
     maxInflight: "256"
     maxQueue: "512"
     queueTimeoutSeconds: "30"
+    engineMaxInflight: "64"
+    engineMaxQueue: "256"
+    engineQueueTimeoutSeconds: "30"
+    engineMaxInflightTokens: ""
+    engineMaxQueueTokens: ""
+    engineMaxInflightMediaBytes: ""
+    engineMaxQueueMediaBytes: ""
     chatMaxInflight: "64"
     chatMaxQueue: "256"
     mediaMaxInflight: "4"
@@ -103,11 +111,12 @@ gateway:
     generationTelemetry: true
     otel:
       enabled: false
-      endpoint: http://otel-collector.observability.svc:4318/v1/traces
+      endpoint: ""
       sampleRatio: "0.05"
       serviceName: triton-openai-gateway
   generationFirstTokenTimeoutSeconds: 120
   generationIdleTimeoutSeconds: 60
+  streamSendTimeoutSeconds: 60
   tokenizerTrustRemoteCode: true
   # Leave empty to create <watcherModelDir|TMP_ROOT|TMPDIR|/tmp>/models-active.
   modelsActiveDir: ""
@@ -225,34 +234,36 @@ resources: {}
 
 startupProbe:
   enabled: true
-  # Probe the gateway process, not model readiness. This keeps the API reachable
-  # while explicit models are still loading.
-  path: /health
-  port: gateway
+  # Allow Triton time to initialize and materialize models at startup.
+  path: /v2/health/live
+  port: http
   initialDelaySeconds: 0
-  failureThreshold: 60
+  failureThreshold: 180
   periodSeconds: 10
   timeoutSeconds: 2
 
 livenessProbe:
   enabled: true
-  path: /health
+  # Check both processes and tolerate short Triton outages before recycling the pod.
+  path: /live
   port: gateway
-  initialDelaySeconds: 15
-  failureThreshold: 3
+  initialDelaySeconds: 0
+  failureThreshold: 12
   periodSeconds: 10
-  timeoutSeconds: 2
+  timeoutSeconds: 3
 
 readinessProbe:
   enabled: true
-  # Set path to /ready to remove the pod from Service endpoints whenever Triton
-  # is not ready. /health keeps the UI/API reachable during model load/unload.
-  path: /health
+  # Set /health to keep the gateway in Service endpoints during Triton startup
+  # or model load/unload.
+  path: /ready
+  # With an empty list, /ready checks only Triton server readiness.
+  requiredModels: []
   port: gateway
   initialDelaySeconds: 5
   failureThreshold: 6
   periodSeconds: 5
-  timeoutSeconds: 2
+  timeoutSeconds: 3
 
 terminationGracePeriodSeconds: 60
 

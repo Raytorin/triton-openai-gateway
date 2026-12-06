@@ -2,13 +2,15 @@
 """Keep pooling prompts on the same native-rendering boundary as generation."""
 import asyncio
 import json
+import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 
 from test_generation_backend_metadata import (  # reuse Triton-only import boundaries
-    Logger, TritonRequest, backend, completion, engine_output, generation_request,
+    BACKEND, Logger, TritonRequest, _load, _module, backend, completion, engine_output, generation_request,
 )
 
 
@@ -169,3 +171,168 @@ def test_model_pooling_dispatch_supplies_native_preparer(pooling_backend, monkey
     assert len(calls) == len(responses) == 1
     assert json.loads(responses[0].outputs["text_output"][0]) == [0.25, 0.75]
     assert model._ongoing_request_count == 0
+
+
+@pytest.mark.parametrize("modality", ["image", "video"])
+def test_pooling_prepares_media_before_native_engine_encode(pooling_backend, monkeypatch, modality):
+    backend = pooling_backend
+    payload = b"synthetic encoded media"
+    decoded = object()
+    with patch.dict(sys.modules, {
+        "utils": _module("utils", __path__=[str(BACKEND / "utils")]),
+        "utils.vision_usage": backend.vision_usage,
+    }):
+        media_module = _load("utils.media", BACKEND / "utils" / "media.py")
+    monkeypatch.setattr(backend.request, "build_multimodal_prompt", media_module.build_multimodal_prompt)
+    monkeypatch.setattr(backend.request, "parse_media_parameters", media_module.parse_media_parameters)
+
+    def decode(values, parameters):
+        assert values == [payload]
+        assert parameters == {"limits_marker": 1}
+        return [decoded]
+
+    monkeypatch.setattr(media_module, f"decode_{modality}_values", decode)
+    prepared = {"type": "multimodal", "prompt_token_ids": [10, 11]}
+    seen = []
+
+    async def prepare(built):
+        assert built.prompt == {
+            "prompt": "checkpoint-rendered placeholder prompt",
+            "multi_modal_data": {modality: [decoded]},
+        }
+        assert built.origins == {modality: (modality,)}
+        seen.append(built)
+        return SimpleNamespace(prompt=prepared, vision_usage=None)
+
+    async def encode(prompt, params, _request_id, **_kwargs):
+        assert prompt is prepared
+        assert params.task == "embed"
+        yield "encoded"
+
+    request = pooling_request(backend, "checkpoint-rendered placeholder prompt", encode)
+    media_values = TritonRequest(**{
+        modality: payload,
+        "media_parameters": b'{"limits_marker":1}',
+    }).inputs
+    request.triton_request.inputs.update(media_values)
+    request.prompt_preparer = prepare
+    assert asyncio.run(collect(request)) == ["encoded"]
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize("tensor_output", [False, True])
+def test_token_pooling_keeps_matrix_rank_and_native_engine_task(pooling_backend, tensor_output):
+    backend = pooling_backend
+    matrix = np.asarray([[0.25, 0.75], [0.5, 0.5]], dtype=float)
+    captured = []
+
+    class TensorValue:
+        ndim = matrix.ndim
+        def numel(self): return matrix.size
+        def detach(self): return self
+        def float(self): return self
+        def cpu(self): return self
+        def numpy(self): return matrix.astype(np.float32)
+        def reshape(self, shape): return matrix.reshape(shape)
+        def tolist(self): return matrix.tolist()
+
+    async def encode(_prompt, params, _request_id, **_kwargs):
+        captured.append(params.task)
+        yield SimpleNamespace(outputs=SimpleNamespace(data=TensorValue()), prompt_token_ids=[10, 11])
+
+    request = pooling_request(backend, "query", encode)
+    payload = {"input": "query", "pooling_params": {}, "pooling_task": "token_embed",
+               "pooling_tensor_output": tensor_output}
+    request.triton_request.inputs.update(
+        TritonRequest(embedding_request=json.dumps(payload).encode()).inputs
+    )
+    outputs = asyncio.run(collect(request))
+    response = request.create_response(outputs[0])
+    assert captured == ["token_embed"]
+    if tensor_output:
+        assert "text_output" not in response.outputs
+        assert response.outputs["pooling_multivector"].dtype == np.float32
+        np.testing.assert_array_equal(response.outputs["pooling_multivector"], matrix)
+    else:
+        assert json.loads(response.outputs["text_output"][0]) == matrix.tolist()
+
+
+def test_frida_joint_uses_official_param_and_unpack_boundaries(pooling_backend, monkeypatch, tmp_path):
+    backend = pooling_backend
+    adapter_globals = backend.request.prepare_frida_pooling.__globals__
+    calls = []
+
+    class TensorValue:
+        def __init__(self, values):
+            self.values = np.asarray(values)
+            self.ndim = self.values.ndim
+
+        def numel(self): return self.values.size
+        def detach(self): return self
+        def float(self): return self
+        def cpu(self): return self
+        def tolist(self): return self.values.tolist()
+
+    packed = TensorValue([9, 8, 7, 6])
+    contract = object()
+
+    def load(config):
+        calls.append("load")
+        assert config is engine_config
+        return SimpleNamespace(contract=contract)
+
+    def joint_params(params):
+        calls.append("params")
+        assert params.task == "token_embed"
+        params.extra_kwargs = {"joint_embeddings": True}
+        params.skip_reading_prefix_cache = True
+        return params
+
+    def unpack(data, config):
+        calls.append("unpack")
+        assert data is packed and config is contract
+        return {"dense": TensorValue([0.25]), "multivector": TensorValue([[0.5, 0.75]])}
+
+    async def encode(_prompt, params, _request_id, **_kwargs):
+        calls.append("encode")
+        assert params.task == "token_embed"
+        assert params.extra_kwargs == {"joint_embeddings": True}
+        assert params.skip_reading_prefix_cache is True
+        yield SimpleNamespace(outputs=SimpleNamespace(data=packed), prompt_token_ids=[10, 11])
+
+    monkeypatch.setitem(adapter_globals, "_frida_runtime", lambda: (unpack, load, joint_params))
+    engine_config = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="Qwen35JointEmbedding", model=str(tmp_path)),
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+    )
+    payload = {
+        "input": "query", "pooling_params": {}, "pooling_task": "plugin", "pooling_adapter": "frida",
+    }
+    request = pooling_request(backend, "query", encode)
+    request.engine_config = engine_config
+    request.triton_request.inputs.update(TritonRequest(embedding_request=json.dumps(payload).encode()).inputs)
+    outputs = asyncio.run(collect(request))
+    response = request.create_response(outputs[0])
+    assert json.loads(response.outputs["text_output"][0]) == {
+        "dense": [0.25], "multivector": [[0.5, 0.75]],
+    }
+    assert calls == ["load", "params", "encode", "unpack"]
+
+
+def test_frida_rejects_the_incompatible_vllm_pin_before_reading_checkpoint(pooling_backend, monkeypatch):
+    from types import ModuleType
+    function = pooling_backend.request.prepare_frida_pooling.__globals__["_frida_runtime"]
+    modules = {
+        "inference_plugins.heads": {"unpack_tensors": object()},
+        "inference_plugins_vllm.checkpoint": {"load_checkpoint": object()},
+        "inference_plugins_vllm.offline": {"joint_pooling_params": object()},
+        "vllm.model_executor.layers.pooler.tokwise.heads": {"TokenEmbeddingPoolerHead": object},
+    }
+    for name, fields in modules.items():
+        module = ModuleType(name)
+        module.__dict__.update(fields)
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setitem(function.__wrapped__.__globals__, "version",
+                        lambda name: "0.32.0+cu129" if name == "vllm" else "0.1.0")
+    with pytest.raises(RuntimeError, match="batched token embedding heads"):
+        function()

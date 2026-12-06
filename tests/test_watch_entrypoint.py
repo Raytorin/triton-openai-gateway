@@ -1,11 +1,13 @@
 import json
 import os
 from pathlib import Path
+import signal
 import stat
 import subprocess
 import tempfile
 import time
 import unittest
+from urllib.parse import urlunsplit
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +21,7 @@ WATCHER_ENV_KEYS = {
     "TRITON_FRONTEND_LOCAL_MODEL_REPOSITORY",
     "WATCHER_MODEL_DIR",
     "WATCHER_MODEL_DIR_SOURCE",
+    "WATCHER_RESTART_DELAY_SECONDS",
 }
 
 
@@ -291,15 +294,15 @@ class WatchEntrypointTests(unittest.TestCase):
             )
 
     def test_remote_path_is_rejected_without_logging_uri(self):
+        sentinel = "fixture-only-marker"
+        remote = urlunsplit(
+            ("s3", f"fixture-user:{sentinel}@minio.example", "/models", "", "")
+        )
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             result = self._run(
                 self._fake_watcher(base),
-                extra_env={
-                    "WATCHER_MODEL_DIR": (
-                        "s3://secret:password@minio.example/models"
-                    ),
-                },
+                extra_env={"WATCHER_MODEL_DIR": remote},
             )
 
             self.assertNotEqual(0, result.returncode)
@@ -307,7 +310,7 @@ class WatchEntrypointTests(unittest.TestCase):
                 "must be a local filesystem path",
                 result.stderr,
             )
-            self.assertNotIn("password", result.stderr)
+            self.assertNotIn(sentinel, result.stderr)
             self.assertNotIn("minio", result.stderr)
 
     def test_missing_watcher_binary_fails_before_triton_startup(self):
@@ -330,7 +333,7 @@ class WatchEntrypointTests(unittest.TestCase):
             env = {key: value for key, value in os.environ.items() if key not in WATCHER_ENV_KEYS}
             env.update(WATCH_TRITON_BIN=str(watcher), TMPDIR=str(base))
             result = subprocess.run(
-                ["bash", "-c", 'source "$1" "${@:2}"', "bash", str(ENTRYPOINT_SCRIPT), *arguments],
+                ["bash", "-c", 'source "$1" "${@:2}"; wait', "bash", str(ENTRYPOINT_SCRIPT), *arguments],
                 env=env,
                 text=True,
                 capture_output=True,
@@ -344,6 +347,118 @@ class WatchEntrypointTests(unittest.TestCase):
             if line.startswith("watcher-arg:")
         ]
         self.assertEqual(forwarded, list(arguments))
+
+    def test_restarts_failed_watcher_and_stops_descendants_on_term(self):
+        self._check_supervision(stop_owner=False)
+
+    def test_stops_watcher_process_group_when_triton_exits(self):
+        self._check_supervision(stop_owner=True)
+
+    def test_restart_delay_rejects_out_of_range_values(self):
+        for value in ("0", "61", "01", ""):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory)
+                result = self._run(
+                    self._fake_watcher(base),
+                    extra_env={"WATCHER_MODEL_DIR": str(base), "WATCHER_RESTART_DELAY_SECONDS": value},
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("WATCHER_RESTART_DELAY_SECONDS must be an integer from 1 to 60", result.stderr)
+
+    def _check_supervision(self, *, stop_owner: bool):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            watcher = self._fake_watcher(base)
+            watcher.write_text(
+                r"""#!/usr/bin/env python3
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+root = Path(os.environ["WATCHER_TEST_ROOT"])
+attempts = root / "attempts"
+first = not attempts.exists()
+with attempts.open("a") as stream:
+    stream.write(f"{os.getpid()} {time.monotonic()}\n")
+if first:
+    sys.exit(17)
+worker = subprocess.Popen([sys.executable, "-c", '''
+import os
+from pathlib import Path
+import signal
+
+root = Path(os.environ["WATCHER_TEST_ROOT"])
+def stop(*args):
+    (root / "descendant-stopped").touch()
+    raise SystemExit
+signal.signal(signal.SIGTERM, stop)
+(root / "descendant").touch()
+signal.pause()
+'''])
+worker.wait()
+""",
+                encoding="utf-8",
+            )
+            env = dict(os.environ)
+            for key in WATCHER_ENV_KEYS:
+                env.pop(key, None)
+            env.update(
+                WATCH_TRITON_BIN=str(watcher),
+                WATCHER_MODEL_DIR=str(base / "download"),
+                WATCHER_RESTART_DELAY_SECONDS="1",
+                WATCHER_TEST_ROOT=str(base),
+            )
+            parent = subprocess.Popen(
+                [
+                    "bash",
+                    "-c",
+                    'source "$1"; printf "%s\n" "$!" >"$WATCHER_TEST_ROOT/supervisor-new"; '
+                    'mv "$WATCHER_TEST_ROOT/supervisor-new" "$WATCHER_TEST_ROOT/supervisor"; exec sleep 30',
+                    "bash",
+                    str(ENTRYPOINT_SCRIPT),
+                ],
+                env=env,
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            supervisor = None
+            try:
+                def wait_for(name: str) -> Path:
+                    path = base / name
+                    deadline = time.monotonic() + 5
+                    while not path.exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(path.exists(), f"watcher did not produce {name}")
+                    return path
+
+                supervisor = int(wait_for("supervisor").read_text())
+                self.assertIsNone(parent.poll(), "the startup hook blocked or exited")
+                wait_for("descendant")
+                attempts = [line.split() for line in (base / "attempts").read_text().splitlines()]
+                self.assertEqual(len(attempts), 2)
+                self.assertNotEqual(attempts[0][0], attempts[1][0])
+                self.assertGreaterEqual(float(attempts[1][1]) - float(attempts[0][1]), 1)
+
+                if stop_owner:
+                    parent.terminate()
+                    parent.wait(timeout=5)
+                else:
+                    os.kill(supervisor, signal.SIGTERM)
+                wait_for("descendant-stopped")
+                if not stop_owner:
+                    self.assertIsNone(parent.poll(), "stopping the watcher stopped Triton")
+            finally:
+                if supervisor is not None:
+                    try:
+                        os.kill(supervisor, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                if parent.poll() is None:
+                    parent.terminate()
+                parent.wait(timeout=5)
 
 
 class WatcherDirectoryTests(unittest.TestCase):

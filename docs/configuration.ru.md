@@ -194,6 +194,11 @@ Triton 26.10/vLLM `structured_outputs` для backend `vllm` и
       "max_inflight": 4,
       "max_queue": 16,
       "queue_timeout_seconds": 30
+    },
+    "engine": {
+      "max_inflight": 64,
+      "max_queue": 256,
+      "queue_timeout_seconds": 30
     }
   },
   "vllm_multimodal": {
@@ -213,7 +218,7 @@ Triton 26.10/vLLM `structured_outputs` для backend `vllm` и
 
 | Группа | Назначение |
 | --- | --- |
-| `admission` | Concurrency, размер очереди и таймаут по модели и route |
+| `admission` | Параллелизм, размер очереди и таймаут маршрута и общих вызовов модели в Triton |
 | `media_history_*` | Правила сохранения прошлых media и текстовой истории |
 | `pdf_*` | Режим извлечения, rendering, chunking и reduce limits PDF |
 | `pdf_rag` | Опциональная embedding-модель и параметры retrieval |
@@ -581,10 +586,12 @@ Thinking должен быть разрешён в `gateway.json` (`hidden` ил
 | --- | --- | --- |
 | `TRITON_BASE_URL` | `http://127.0.0.1:8000` | Triton HTTP endpoint |
 | `TRITON_GRPC_URL` | `127.0.0.1:8001` | Triton gRPC endpoint |
+| `GATEWAY_REQUIRED_MODELS` | `[]` | JSON-массив имён моделей Triton, обязательных для `/ready`. В Helm задаётся через `readinessProbe.requiredModels` |
 | `WATCHER_MODEL_DIR` | не задано | Явная локальная директория временных checkout `folder*` Triton |
 | `TMP_ROOT` | не задано | Обратно совместимый alias корня watcher |
 | `TMPDIR` | системное значение | Временная директория Triton и автоматический fallback watcher |
 | `MODELS_ACTIVE_DIR` | `<watcher-root>/models-active` | Стабильные ссылки активных моделей |
+| `WATCHER_RESTART_DELAY_SECONDS` | `2` | Задержка перед перезапуском watcher после сбоя, от 1 до 60 секунд |
 | `WATCHER_CLEANUP_GRACE_SECONDS` | `300` | Период неизменности файлов перед удалением неактивной локальной копии |
 | `WATCHER_CLEANUP_INTERVAL_SECONDS` | `30` | Минимальный интервал между попытками очистки одной копии |
 | `WATCHER_PROC_ROOT` | `/proc` | Точка монтирования полных сведений о процессах контейнера для защиты используемых копий |
@@ -592,7 +599,9 @@ Thinking должен быть разрешён в `gateway.json` (`hidden` ил
 | `REQUEST_TIMEOUT_SECONDS` | `600` | Максимальная длительность вызова генерации в Triton. Для остальных вызовов сохраняется таймаут обращения к Triton. В Helm `gateway.requestTimeoutSeconds` |
 | `GATEWAY_GENERATION_FIRST_TOKEN_TIMEOUT_SECONDS` | `120` | Время ожидания первого токена с учётом очереди в Triton и обработки входа моделью. В Helm `gateway.generationFirstTokenTimeoutSeconds` |
 | `GATEWAY_GENERATION_IDLE_TIMEOUT_SECONDS` | `60` | Максимальная пауза после первого токена. Каждый новый токен запускает отсчёт заново. В Helm `gateway.generationIdleTimeoutSeconds` |
+| `GATEWAY_STREAM_SEND_TIMEOUT_SECONDS` | `60` | Максимальное время отправки одного SSE-сообщения. Gateway закрывает зависший поток и освобождает ресурсы. В Helm `gateway.streamSendTimeoutSeconds` |
 | `GATEWAY_MAX_REQUEST_BODY_BYTES` | `268435456` | Максимальный размер HTTP request body |
+| `VLLM_MULTIMODAL_MAX_REQUEST_BYTES` | `805306368` | Общий размер закодированных вложений для Triton. Gateway проверяет лимит при подготовке нативных медиа |
 | `TOKENIZER_PRELOAD` | `true` | Предзагрузка tokenizer активных моделей |
 | `TOKENIZER_TRUST_REMOTE_CODE` | `true` | Разрешение remote code токенайзера |
 
@@ -604,6 +613,12 @@ Thinking должен быть разрешён в `gateway.json` (`hidden` ил
 уже полученных данных клиенту в него не входит.
 Если backend отдаёт только готовый результат, действует общий лимит.
 
+Параметр `generation.stream_framing` в `gateway.json` задаёт формат потока
+бэкенда. `delta` передаёт новые фрагменты, `cumulative` передаёт накопленный
+текст. Для встроенного и штатного vLLM по умолчанию используется `delta`,
+в том числе при недоступных метаданных. DeepSeek использует свой потоковый
+протокол, Python chat отдаёт буферизованный результат.
+
 ### Watchdog Gateway
 
 Фоновый supervisor проверяет локальный `/health`, который отвечает без обращения
@@ -611,8 +626,10 @@ Thinking должен быть разрешён в `gateway.json` (`hidden` ил
 ждёт до 10 секунд, при необходимости отправляет SIGKILL и запускает новый процесс.
 При падении процесса перезапуск выполняется без ожидания трёх проверок. На запуск
 до первого успешного ответа отводится 60 секунд; единичный сбой не вызывает рестарт.
-После остановки ранее доступного Triton supervisor завершает gateway и выходит,
-чтобы не мешать завершению контейнера. Перезапуск обрывает текущие запросы gateway.
+Во время сбоев HTTP-проверок Triton Gateway продолжает работу. Readiness отражает
+доступность Triton, а supervisor следит за самим процессом Triton. Когда процесс
+завершается, supervisor останавливает Gateway и выходит. Перезапуск Gateway
+прерывает его текущие запросы.
 
 | Переменная | По умолчанию | Назначение |
 | --- | --- | --- |
@@ -628,6 +645,40 @@ Thinking должен быть разрешён в `gateway.json` (`hidden` ил
 показывают состояние и перезапускают только gateway. Таймауты и коды возврата
 описаны в [разделе эксплуатации](operations.ru.md#состояние-и-перезапуск-gateway).
 
+### Общий лимит вызовов Triton
+
+Каждый процесс Gateway ограничивает параллельные вызовы одной модели Triton
+для всех маршрутов и транспортов. В лимит входят отдельные элементы батчей
+embeddings и pooling, вспомогательные вызовы и алиасы одной модели Triton.
+Один вызов занимает один слот до закрытия транспорта. У очереди свой таймаут,
+после неё начинают действовать таймауты генерации. При перегрузке Gateway
+возвращает ошибку лимита. Если Chat уже отправил заголовки потока, ошибка
+передаётся через SSE.
+
+| Переменная | Значение по умолчанию | Ключ Helm в `gateway.admission` |
+| --- | ---: | --- |
+| `GATEWAY_ENGINE_MAX_INFLIGHT_REQUESTS` | `64` | `engineMaxInflight` |
+| `GATEWAY_ENGINE_MAX_QUEUE_SIZE` | `256` | `engineMaxQueue` |
+| `GATEWAY_ENGINE_QUEUE_TIMEOUT_SECONDS` | `30` | `engineQueueTimeoutSeconds` |
+| `GATEWAY_ENGINE_MAX_INFLIGHT_TOKENS` | не задан | `engineMaxInflightTokens` |
+| `GATEWAY_ENGINE_MAX_QUEUE_TOKENS` | не задан | `engineMaxQueueTokens` |
+| `GATEWAY_ENGINE_MAX_INFLIGHT_MEDIA_BYTES` | не задан | `engineMaxInflightMediaBytes` |
+| `GATEWAY_ENGINE_MAX_QUEUE_MEDIA_BYTES` | не задан | `engineMaxQueueMediaBytes` |
+
+Значения для модели можно задать в `admission.engine` в её `gateway.json`.
+`max_queue: 0` отклоняет новые вызовы сразу, если все слоты заняты. В метриках
+общий лимит отмечается меткой `scope="engine"`.
+
+Бюджеты нагрузки можно настроить на модель в `admission.engine` через
+`max_inflight_tokens`, `max_queue_tokens`, `max_inflight_media_bytes` и
+`max_queue_media_bytes`. Для Chat учитываются токены готового промпта,
+резерв медиа и лимит ответа. Для эмбеддингов учитываются ID токенов, когда
+они доступны. Для сырого текста используется размер UTF-8 как оценка.
+Медиа учитываются по размеру закодированных вложений, нативная транскрипция
+учитывается по размеру PCM. Если один вызов превышает активный бюджет,
+Gateway возвращает HTTP 413. При переполнении очереди возвращает HTTP 429.
+Метрика `triton_gateway_engine_admission_work` показывает занятый бюджет.
+
 ### CPU-подготовка
 
 Chat и Responses выполняют шаблоны, токенизацию, укладывание контекста и подсчёт
@@ -638,6 +689,9 @@ Chat и Responses выполняют шаблоны, токенизацию, у�
 `GATEWAY_EMBEDDING_MAX_CONCURRENCY` (по умолчанию `8`) ограничивает число вызовов
 инференса и рабочих задач внутри одного embedding-запроса. При ошибке или отмене
 batch незавершённые backend-вызовы останавливаются до освобождения admission.
+`GATEWAY_EMBEDDING_MAX_BATCH_SIZE` (по умолчанию `256`, в Helm
+`gateway.embeddingMaxBatchSize`) ограничивает число входов в обычном
+embeddings до токенизации. Hybrid embeddings и Pooling используют свои лимиты.
 
 Одновременные запросы к одному токенизатору разделяют его загрузку. Загрузка другой
 модели не удерживает общую блокировку кэша реестра. Холодная загрузка всё ещё может

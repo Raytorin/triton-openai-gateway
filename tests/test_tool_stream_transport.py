@@ -122,6 +122,29 @@ def test_tool_arguments_arrive_before_call_and_generation_finish(monkeypatch, tr
     asyncio.run(run())
 
 
+def test_tool_argument_deltas_do_not_resanitize_unchanged_prose(monkeypatch):
+    async def run():
+        prose = "A paragraph preceding the tool response. " * 80
+        source_for(monkeypatch, [prose, '<tool_call>{"name":"lookup","arguments":{"query":"',
+                                *["x"] * 30, '"}}</tool_call>'])
+        rescans = []
+        original = tc.sanitize_generated_text
+
+        def count_flush(text):
+            rescans.append(len(text))
+            return original(text)
+
+        monkeypatch.setattr(tc, "sanitize_generated_text", count_flush)
+        payloads = [payload async for frame in stream_for("grpc") if (payload := decode(frame))]
+        deltas = [payload["choices"][0]["delta"] for payload in payloads]
+        assert "".join(delta.get("content", "") for delta in deltas) == prose
+        calls = [call for delta in deltas for call in delta.get("tool_calls", [])]
+        assert len(calls) > 20
+        assert rescans == [len(prose)]
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("transport", ["http", "grpc", "native"])
 @pytest.mark.parametrize("value", ["fixture-query", 42])
 def test_strict_tools_stream_only_complete_validated_calls(monkeypatch, transport, value):

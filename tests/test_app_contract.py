@@ -18,6 +18,8 @@ EXPECTED_OPERATIONS = {
     "/v1/models/{model_id}": {"get"},
     "/v1/embeddings": {"post"},
     "/v1/hybrid_embeddings": {"post"},
+    "/v1/pooling": {"post"},
+    "/v1/systemone": {"post"},
     "/rerank": {"post"},
     "/v1/rerank": {"post"},
     "/v2/rerank": {"post"},

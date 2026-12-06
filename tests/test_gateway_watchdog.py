@@ -15,7 +15,7 @@ CONTROL = ROOT / "docker" / "triton-gateway"
 
 
 @contextlib.contextmanager
-def supervisor(tmp_path, *, mode="healthy", grace="0", threshold="2"):
+def supervisor(tmp_path, *, mode="healthy", grace="0", threshold="2", exec_owner=False):
     binary = tmp_path / "bin"
     binary.mkdir()
     uvicorn = binary / "uvicorn"
@@ -70,8 +70,9 @@ raise SystemExit(1 if failed else 0)
            "GATEWAY_STARTUP_GRACE_SECONDS": grace, "GATEWAY_STOP_GRACE_SECONDS": "1",
            "GATEWAY_RESTART_DELAY_SECONDS": "1", "TRITON_BASE_URL": "http://triton.test",
            "GATEWAY_RUN_DIR": str(tmp_path / "run")}
+    owner = "exec sleep 60" if exec_owner else 'wait "$gateway_supervisor_pid"'
     process = subprocess.Popen(
-        ["bash", "-c", 'source "$1"; wait "$gateway_supervisor_pid"', "bash",
+        ["bash", "-c", 'source "$1"; ' + owner, "bash",
          str(ROOT / "docker" / "90-triton-chat-gateway.sh")],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         start_new_session=True,
@@ -150,14 +151,29 @@ def test_startup_grace_allows_slow_gateway(tmp_path):
         assert len(starts(tmp_path)) == 1
 
 
-def test_triton_shutdown_stops_gateway_without_restart(tmp_path):
+def test_transient_triton_outage_keeps_gateway_and_supervisor_alive(tmp_path):
     with supervisor(tmp_path) as process:
         wait_for(lambda: probes(tmp_path) >= 1, process)
         (tmp_path / "triton-down").touch()
-        output, _ = process.communicate(timeout=8)
-        assert process.returncode == 0, output
-        assert "Triton stopped responding" in output
+        previous = probes(tmp_path)
+        wait_for(lambda: probes(tmp_path) >= previous + 3, process)
+        status = control(process, "status")
+        assert "triton live: unavailable" in output(status)
         assert len(starts(tmp_path)) == 1
+        (tmp_path / "triton-down").unlink()
+        assert control(process, "status").returncode == 0
+
+
+def test_supervisor_reaps_gateway_when_sourced_owner_exits_after_exec(tmp_path):
+    with supervisor(tmp_path, exec_owner=True) as process:
+        wait_for(lambda: probes(tmp_path) >= 1, process)
+        assert Path(f"/proc/{process.pid}/comm").read_text().strip() == "sleep"
+        process.terminate()
+        logs, _ = process.communicate(timeout=5)
+        assert process.returncode == -signal.SIGTERM, logs
+        assert "Triton owner process exited" in logs
+        assert len(starts(tmp_path)) == 1
+        assert "phase=stopped" in (tmp_path / "run" / "state").read_text()
         with pytest.raises(ProcessLookupError):
             os.kill(int(starts(tmp_path)[0]), 0)
 
@@ -482,8 +498,8 @@ def test_stale_pid_record_does_not_signal_unrelated_process(tmp_path, command):
         unrelated.wait(timeout=3)
 
 
-def test_triton_shutdown_during_manual_restart_prevents_replacement(tmp_path):
-    with supervisor(tmp_path, mode="manual-hung") as process:
+def test_triton_owner_exit_during_manual_restart_prevents_replacement(tmp_path):
+    with supervisor(tmp_path, mode="manual-hung", exec_owner=True) as process:
         wait_for(lambda: probes(tmp_path) >= 1, process)
         old_pid = int(starts(tmp_path)[0])
         caller = subprocess.Popen(
@@ -500,11 +516,12 @@ def test_triton_shutdown_during_manual_restart_prevents_replacement(tmp_path):
                 return False
 
             wait_for(old_gateway_stopped, process)
-            (tmp_path / "triton-down").touch()
+            process.terminate()
             result = caller.communicate(timeout=8)[0]
             assert caller.returncode != 0, result
-            process.communicate(timeout=8)
-            assert process.returncode == 0
+            logs, _ = process.communicate(timeout=8)
+            assert process.returncode == -signal.SIGTERM, logs
+            assert "Triton owner process exited" in logs
             assert len(starts(tmp_path)) == 1
         finally:
             if caller.poll() is None:
