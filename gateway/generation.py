@@ -3,6 +3,7 @@
 
 from dataclasses import replace
 import asyncio
+from contextlib import contextmanager
 import logging
 import time
 import uuid
@@ -88,6 +89,7 @@ from .vllm_media import (
     materialize_native_remote_media,
     prepare_vllm_media_conversation,
     requires_gateway_media_preprocessing,
+    transcribe_chat_audio,
 )
 
 
@@ -96,6 +98,18 @@ from .generation_types import GenerationResult, GenerationStream, generation_str
 
 registry = ModelRegistry()
 admission = AdmissionController()
+
+
+@contextmanager
+def _observe_media_processing(model: str, kind: str):
+    started_at = time.monotonic()
+    try:
+        yield
+    except VllmMediaProcessingError as exc:
+        MEDIA_PROCESSING.labels(model, kind, "error").observe(time.monotonic() - started_at)
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    else:
+        MEDIA_PROCESSING.labels(model, kind, "success").observe(time.monotonic() - started_at)
 
 
 async def generate(request: ChatCompletionRequest, *, context_mode: str | None = None) -> GenerationResult | GenerationStream:
@@ -529,7 +543,16 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
         )
     conversation = strip_gateway_metadata(conversation)
 
-    prepare_media = requires_gateway_media_preprocessing(backend, request_media, media_settings)
+    use_triton_asr = (
+        backend in {"vllm", "vllm_multimodal"}
+        and bool(request_media.audios)
+        and bool(media_settings.audio_asr_profile)
+    )
+    media_for_preprocessing = (
+        replace(request_media, audios=[], order=[kind for kind in request_media.order if kind != "audio"])
+        if use_triton_asr else request_media
+    )
+    prepare_media = requires_gateway_media_preprocessing(backend, media_for_preprocessing, media_settings)
     check_vision_policy = context_mode is None or backend == "vllm_deepseek"
     if check_vision_policy and request_media.images:
         # Check the current turn before rendering and any images about to be
@@ -539,12 +562,15 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
             validate_vision(model_path)
             check_vision_policy = False
 
+    if use_triton_asr:
+        with _observe_media_processing(request.model, "audio"):
+            conversation = await transcribe_chat_audio(conversation, request_media.audios, media_settings)
+
     if prepare_media:
         media_kind = "pdf" if request_media.pdfs else (
             "video" if request_media.videos else "audio"
         )
-        media_started_at = time.monotonic()
-        try:
+        with _observe_media_processing(request.model, media_kind):
             pdf_embedding = None
             if media_settings.pdf_embedding_model and request_media.pdfs:
                 embedding_backend = registry.get_backend(
@@ -572,19 +598,10 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
                 model_path,
                 media_tokenizer,
                 conversation,
-                request_media,
+                media_for_preprocessing,
                 sampling_parameters,
                 settings=media_settings,
                 pdf_embedding=pdf_embedding,
-            )
-        except VllmMediaProcessingError as exc:
-            MEDIA_PROCESSING.labels(request.model, media_kind, "error").observe(
-                time.monotonic() - media_started_at
-            )
-            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-        else:
-            MEDIA_PROCESSING.labels(request.model, media_kind, "success").observe(
-                time.monotonic() - media_started_at
             )
 
     conversation = add_system_instruction(

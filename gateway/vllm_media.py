@@ -17,6 +17,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from fastapi import HTTPException
+
+from .audio_models import (
+    AudioModelConfigurationError, TritonAudioTranscriptionModel, load_audio_transcription_models,
+)
 from .batch import run_bounded_batch
 from .cpu_work import checkpoint, run_cpu
 from .media_preprocessing import (
@@ -40,6 +45,7 @@ from .multimodal import MediaPayload, MediaPayloads, encode_media_payload
 from .observability import log_event
 from .metrics import PDF_EMBEDDING_CACHE
 from .settings import logger
+from .triton_asr import transcribe_with_triton
 
 
 _pdf_embedding_cache: OrderedDict[str, tuple[float, ...]] = OrderedDict()
@@ -185,6 +191,62 @@ def _path_as_base64(path: Path) -> str:
             if not chunk:
                 return encoded.getvalue()
             encoded.write(base64.b64encode(chunk).decode("ascii"))
+
+
+async def transcribe_chat_audio(
+    conversation: list[dict[str, Any]],
+    audios: list[MediaPayload],
+    settings: VllmMediaSettings,
+) -> list[dict[str, Any]]:
+    try:
+        profile = load_audio_transcription_models().get(settings.audio_asr_profile)
+    except AudioModelConfigurationError as exc:
+        raise VllmMediaProcessingError("Audio transcription is unavailable", 503) from exc
+    if not isinstance(profile, TritonAudioTranscriptionModel):
+        raise VllmMediaProcessingError("The configured chat ASR profile must refer to a Triton ASR model", 503)
+
+    if settings.temp_dir is not None:
+        settings.temp_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="triton-chat-audio-", dir=settings.temp_dir) as directory:
+        decoded = await run_cpu(
+            _decode_audio_attachments, audios, Path(directory), settings,
+            max_clip_seconds=profile.max_duration_seconds,
+        )
+
+    transcripts = []
+    for audio in decoded:
+        try:
+            result = await transcribe_with_triton(audio, profile)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise VllmMediaProcessingError("The ASR model could not transcribe the audio attachment", 502) from exc
+        transcripts.append(
+            f"[Audio transcript]\n{result.text}" if result.text.strip() else "[Audio transcript: no speech recognized]"
+        )
+    return _replace_audio_with_transcripts(conversation, transcripts)
+
+
+def _replace_audio_with_transcripts(
+    conversation: list[dict[str, Any]], transcripts: list[str],
+) -> list[dict[str, Any]]:
+    remaining = iter(transcripts)
+    updated = []
+    for message in conversation:
+        content = message.get("content")
+        if not isinstance(content, list) or not any(part.get("type") == "audio" for part in content):
+            updated.append(message)
+            continue
+        parts = [
+            {"type": "text", "text": next(remaining)} if part.get("type") == "audio" else part
+            for part in content
+        ]
+        if all(part.get("type") == "text" for part in parts):
+            content = "\n".join(part["text"] for part in parts if part.get("text"))
+        else:
+            content = parts
+        updated.append({**message, "content": content})
+    return updated
 
 
 async def prepare_vllm_media_conversation(

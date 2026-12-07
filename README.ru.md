@@ -292,16 +292,18 @@ curl http://localhost:8080/v1/audio/transcriptions \
 Параметры профиля `chunk_length_s` и `stride_length_s` управляют транскрипцией
 без таймкодов.
 
-Для ASR-ансамбля, загруженного в Triton, укажите `backend: triton_asr`.
-Поле `model` задаёт имя ансамбля в Triton, а `max_duration_seconds` — лимит
-длительности после декодирования. Пример для экспортированного GigaAM v3 E2E
-RNNT. [Инструкция разработчиков GigaAM](https://github.com/salute-developers/GigaAM/blob/7447938d791c4f3e643386ee22c33777004293a5/triton_scripts/README.md)
+Для ASR-модели в Triton укажите `backend: triton_asr`. Поле `model` задаёт имя
+модели в Triton, а `max_duration_seconds` — лимит длительности после
+декодирования. [Профиль GigaAM-Multilingual-v2](examples/gigaam-multilingual-v2/README.ru.md)
+работает внутри Triton через Python backend и ONNX Runtime CUDA. Ниже приведён
+пример профиля для экспортированного ансамбля GigaAM v3 E2E RNNT.
+[Инструкция разработчиков GigaAM](https://github.com/salute-developers/GigaAM/blob/7447938d791c4f3e643386ee22c33777004293a5/triton_scripts/README.md)
 
 ```json
 {"gigaam-v3":{"backend":"triton_asr","model":"gigaam_rnnt_onnx","max_duration_seconds":25,"language":"ru"}}
 ```
 
-Ансамбль принимает одноканальное аудио 16 кГц через одномерный тензор
+Модель в Triton принимает одноканальное аудио 16 кГц через одномерный тензор
 `audio_batch` (FP32) и число отсчётов через одномерный `audio_lengths` (INT64).
 Каждому файлу соответствует одна строка UTF-8 в `texts` (BYTES). Доступны
 форматы `json` и `text`. Поле `language` в профиле позволяет указать в запросе
