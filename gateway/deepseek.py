@@ -391,11 +391,14 @@ class DeepSeekOutput:
 
     def finish(self, *, length=False, authoritative=False):
         length = length and (authoritative or not self.stopped)
+        events = []
         if self.pending and not self.finished:
             if not length:
                 _invalid('incomplete service marker or DSML block')
+            # An unfinished EOS prefix in plain output is still generated text.
+            if not self.after_tools and EOS.startswith(self.pending):
+                events.extend(self._push(self.pending))
             self.pending = ''
-        events = []
         if not self.finished:
             reason = self.recipe.InferenceFinishReason.Length if length else self.recipe.InferenceFinishReason.Stop
             events.extend(self._chunks(self.processor.push(self.recipe.InferenceChunk.finish(reason))))
@@ -528,7 +531,8 @@ class DeepSeekJsonOutput:
         pass
 
 
-async def generate(request, tokenizer, prompt, sampling, settings, tools, *, headers, extensions, media=None):
+async def generate(request, tokenizer, prompt, sampling, settings, tools, *, headers, extensions,
+                   media=None, includes_prompt: bool = False):
     from . import triton_client as tc
     response_id = f'chatcmpl-{uuid.uuid4().hex}'; created = int(time.time())
 
@@ -556,7 +560,8 @@ async def generate(request, tokenizer, prompt, sampling, settings, tools, *, hea
                 yield event(delta)
             metadata = None
             async with aclosing(tc.stream_triton_text_deltas(request.model, prompt, sampling,
-                    **({'media': media} if media is not None else {}))) as source:
+                    **({'media': media} if media is not None else {}),
+                    **({'includes_prompt': True} if includes_prompt else {}))) as source:
                 async for text in source:
                     if metadata is not None and metadata.finished and text:
                         raise GenerationMetadataError('Triton continued text after terminal metadata')

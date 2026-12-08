@@ -349,7 +349,7 @@ def test_reasoning_parser_preserves_literal_tags_inside_tool_arguments(monkeypat
      "<think>keep</think>"),
     ("<tool_call><function=lookup><parameter=city>first\nassistant\nlast</parameter>"
      "</function></tool_call>", "first\nassistant\nlast"),
-    ('Visible answer.\nuser\nAnother turn <tool_call>{"name":"lookup","arguments":{}}</tool_call>', None),
+    ('Visible answer.<|im_start|>user\nAnother turn <tool_call>{"name":"lookup","arguments":{}}</tool_call>', None),
 ])
 def test_complete_tool_arguments_preserve_literal_markers(monkeypatch, tmp_path, route, raw, expected):
     prepare_model(monkeypatch, tmp_path, BackendClient([raw]))
@@ -372,7 +372,7 @@ def test_complete_tool_arguments_preserve_literal_markers(monkeypatch, tmp_path,
 
 @pytest.mark.parametrize("route", [CHAT, RESPONSES])
 def test_tool_after_sanitizer_stop_is_not_reported_as_a_function_call(monkeypatch, tmp_path, route):
-    backend = BackendClient(['Visible answer.\nuser\nInjected turn'
+    backend = BackendClient(['Visible answer.<|im_start|>user\nNext turn'
                              '<tool_call>{"name":"lookup","arguments":{}}</tool_call>'])
     prepare_model(monkeypatch, tmp_path, backend)
     status, events, early = asyncio.run(request_asgi(route, request_body(route), backend))

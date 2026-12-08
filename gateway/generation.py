@@ -74,9 +74,11 @@ from .reasoning import (
     split_reasoning_output,
 )
 from .responses_media import validate_vision
-from .sanitizer import sanitize_generated_text, strip_prompt_echo
+from .output_contract import strip_declared_prompt_echo
+from .sanitizer import sanitize_generated_text, strip_prompt_echo, trim_completion_at_marker
 from .schemas import ChatCompletionRequest
 from .settings import LOG_PROMPT_PREVIEW, logger
+from .structured_output import validate_structured_output
 from .tool_contract import validate_tool_events, validate_tool_output, validate_tool_request
 from .tool_parsers import extract_tool_calls
 from .triton_client import call_triton, call_triton_multimodal, call_triton_native_multimodal, call_triton_python_chat, stream_python_chat_to_openai, stream_tool_aware_multimodal_response, stream_tool_aware_native_multimodal_response, stream_tool_aware_response, stream_triton_multimodal_to_openai, stream_triton_native_multimodal_to_openai, stream_triton_to_openai
@@ -895,6 +897,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
         raise HTTPException(500, "Cumulative stream framing is unavailable for this generation backend")
 
     work = EngineWork(prompt_tokens + reserved_media_tokens + budget.effective, encoded_media_bytes(media))
+    echo_options = {"includes_prompt": True} if limits.includes_prompt else {}
 
     def weighted_stream(source, **options):
         return generation_stream(stream_with_engine_work(source, request.model, work), **options)
@@ -905,6 +908,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
             result = await generate_deepseek(request, tokenizer, prompt, sampling_parameters,
                 reasoning_settings, tools,
                 media=media if media.has_any else None,
+                **echo_options,
                 headers=_chat_stream_headers(reasoning_settings, context_preparation, budget),
                 extensions={"reasoning_status": reasoning_settings.response_status(),
                             "context_status": context_preparation.response_status()})
@@ -924,6 +928,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
                     tools,
                     tool_parser,
                     reasoning_settings,
+                    **echo_options,
                 ),
                 media_type="text/event-stream",
                 headers=_chat_stream_headers(
@@ -946,7 +951,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
                         tools,
                         tool_parser,
                         reasoning_settings,
-                        stream_framing=stream_framing,
+                        stream_framing=stream_framing, **echo_options,
                     ),
                     media_type="text/event-stream",
                     headers=_chat_stream_headers(
@@ -964,7 +969,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
                     sampling_parameters,
                     media,
                     reasoning_settings,
-                    stream_framing=stream_framing,
+                    stream_framing=stream_framing, **echo_options,
                 ),
                 media_type="text/event-stream",
                 headers=_chat_stream_headers(
@@ -985,7 +990,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
                     tools,
                     tool_parser,
                     reasoning_settings=reasoning_settings,
-                    stream_framing=stream_framing,
+                    stream_framing=stream_framing, **echo_options,
                 ),
                 media_type="text/event-stream",
                 headers=_chat_stream_headers(
@@ -1005,7 +1010,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
                     tools,
                     tool_parser,
                     reasoning_settings,
-                    stream_framing=stream_framing,
+                    stream_framing=stream_framing, **echo_options,
                 ),
                 media_type="text/event-stream",
                 headers=_chat_stream_headers(
@@ -1024,7 +1029,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
                     sampling_parameters,
                     images,
                     reasoning_settings=reasoning_settings,
-                    stream_framing=stream_framing,
+                    stream_framing=stream_framing, **echo_options,
                 ),
                 media_type="text/event-stream",
                 headers=_chat_stream_headers(
@@ -1041,7 +1046,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
                 prompt,
                 sampling_parameters,
                 reasoning_settings,
-                stream_framing=stream_framing,
+                stream_framing=stream_framing, **echo_options,
             ),
             media_type="text/event-stream",
             headers=_chat_stream_headers(
@@ -1076,7 +1081,9 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
         else:
             generated_text = await call_triton(request.model, prompt, sampling_parameters)
     engine_metadata = metadata_of(generated_text)
-    raw_generated_text = GenerationOutput(strip_prompt_echo(prompt, generated_text), engine_metadata)
+    if limits.includes_prompt:
+        generated_text = strip_declared_prompt_echo(generated_text, prompt)
+    raw_generated_text = GenerationOutput(generated_text, engine_metadata)
     log_completion(request.model, raw_generated_text, engine_metadata)
     if structured_response:
         reasoning_result = ReasoningResult("", raw_generated_text, False)
@@ -1086,7 +1093,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
         reasoning_result = await run_cpu(split_reasoning_output, raw_generated_text, reasoning_settings)
     generated_text, caller_stopped = await run_cpu(truncate_at_caller_stop, reasoning_result.content, request.stop)
     if not structured_response and not tools:
-        generated_text, _ = await run_cpu(sanitize_generated_text, generated_text)
+        generated_text, _ = await run_cpu(trim_completion_at_marker, generated_text)
     tool_calls, remaining_text = (
         await run_cpu(extract_tool_calls, generated_text, tools, tool_parser, sanitize_prose=True)
         if tools and not structured_response
@@ -1109,6 +1116,9 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
         token_limit_reached=completion_reached_token_limit(usage, sampling_parameters),
         tool_calls=bool(tool_calls),
         caller_stopped=caller_stopped,
+    )
+    await validate_structured_output(
+        request, remaining_text, finish_reason, metadata=engine_metadata, caller_stopped=caller_stopped,
     )
     log_chat_response_debug(
         request,

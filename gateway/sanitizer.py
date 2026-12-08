@@ -6,9 +6,13 @@ from __future__ import annotations
 import re
 
 
-DEFAULT_CHAT_STOP_SEQUENCES = [
+_SERVICE_MARKERS = (
     "<|im_end|>",
     "<|im_start|>",
+)
+_SERVICE_MARKER_OVERLAP = max(map(len, _SERVICE_MARKERS)) - 1
+DEFAULT_CHAT_STOP_SEQUENCES = [
+    *_SERVICE_MARKERS,
     "\nuser\n",
     "\nUser\n",
     "\nassistant\n",
@@ -46,6 +50,18 @@ def strip_prompt_echo(prompt: str, generated_text: str) -> str:
     if generated_text.startswith(prompt):
         return generated_text[len(prompt) :]
     return generated_text
+
+
+def trim_completion_at_marker(text: str) -> tuple[str, bool]:
+    cut_at = _service_marker_index(text, 0)
+    if cut_at is None:
+        return text, False
+    return text[:cut_at], True
+
+
+def _service_marker_index(text: str, start: int) -> int | None:
+    first, _ = _find_first_tag(text, _SERVICE_MARKERS, start)
+    return first if first >= 0 else None
 
 
 def _looks_like_reasoning(text: str) -> bool:
@@ -145,9 +161,10 @@ class StreamingSanitizer:
     Thinking removal and leading role cleanup retain their stateless semantics.
     If either revises the visible prefix, all scan cursors reset automatically.
     """
-    def __init__(self):
+    def __init__(self, *, protocol_only: bool = False):
         self.source = ""
         self.has_thinking_tags = False
+        self.protocol_only = protocol_only
         self.reset_visible()
 
     def reset_visible(self) -> None:
@@ -159,6 +176,16 @@ class StreamingSanitizer:
         self.stopped: tuple[str, bool] | None = None
 
     def sanitize(self, text: str) -> tuple[str, bool]:
+        if self.protocol_only:
+            self.prepare(text)
+            if self.stopped is not None:
+                return self.stopped
+            start = max(0, len(self.previous) - _SERVICE_MARKER_OVERLAP)
+            self.previous = text
+            if (cut_at := _service_marker_index(text, start)) is not None:
+                self.stopped = text[:cut_at], True
+                return self.stopped
+            return text, False
         return sanitize_generated_text(text, streaming=True, _state=self)
 
     def prepare(self, text: str) -> None:

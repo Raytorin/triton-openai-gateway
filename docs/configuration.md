@@ -623,6 +623,12 @@ Set `generation.stream_framing` in the model's `gateway.json` to `delta` or
 paths default to deltas regardless of whether generation metadata is available.
 DeepSeek uses its dedicated delta protocol. The Python chat path buffers results.
 
+For Chat Completions and Responses, set `generation.includes_prompt` to
+`true` only when the backend prepends the full input prompt to its output.
+The default is `false`, which preserves generated text even if it starts with
+the same words as the prompt. The echo setting is independent of stream framing.
+For a custom streaming backend, declare its framing explicitly as well.
+
 ### Gateway Watchdog
 
 A background supervisor probes the local `/health` endpoint, which does not call

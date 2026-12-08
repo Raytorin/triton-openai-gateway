@@ -69,6 +69,13 @@ def test_generation_profile_rejects_invalid_stream_framing(tmp_path, value):
     assert error.value.status_code == 500
 
 
+def test_generation_profile_requires_boolean_prompt_echo(tmp_path):
+    assert limits(tmp_path).includes_prompt is False
+    assert limits(tmp_path, config={"includes_prompt": True}).includes_prompt is True
+    with pytest.raises(HTTPException, match="generation.includes_prompt"):
+        limits(tmp_path, config={"includes_prompt": "false"})
+
+
 def test_runtime_context_required_and_override_cannot_expand(tmp_path):
     with pytest.raises(HTTPException, match="Unknown runtime context"):
         load_generation_limits(tmp_path, thinking=False)

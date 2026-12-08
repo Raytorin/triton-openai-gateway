@@ -17,7 +17,7 @@ from referencing import Registry
 from referencing.exceptions import Unresolvable
 from referencing.jsonschema import DRAFT202012
 
-from .sanitizer import sanitize_generated_text
+from .sanitizer import trim_completion_at_marker
 
 
 QWEN3_CODER_PARSER = "qwen3_coder"
@@ -231,7 +231,7 @@ def _extract_tool_calls(
     for start, end, payload, function_name in _tool_blocks(generated_text, scan_start):
         if sanitize_prose:
             prefix = _remove_spans(generated_text[:start], parsed_spans)
-            visible, stopped = sanitize_generated_text(prefix)
+            visible, stopped = trim_completion_at_marker(prefix)
             if stopped:
                 return tool_calls, visible
         if function_name is not None:
@@ -257,7 +257,7 @@ def _extract_tool_calls(
 
     content = _remove_spans(generated_text, parsed_spans) if parsed_spans else generated_text
     if sanitize_prose:
-        content, _ = sanitize_generated_text(content)
+        content, _ = trim_completion_at_marker(content)
     return tool_calls, content
 
 
