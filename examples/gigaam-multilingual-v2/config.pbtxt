@@ -1,0 +1,17 @@
+name: "gigaam-multilingual-v2"
+backend: "python"
+max_batch_size: 0
+
+input [
+  { name: "audio_batch" data_type: TYPE_FP32 dims: [-1] },
+  { name: "audio_lengths" data_type: TYPE_INT64 dims: [1] },
+  { name: "LANGUAGE" data_type: TYPE_STRING dims: [1] optional: true }
+]
+output [
+  { name: "texts" data_type: TYPE_STRING dims: [1] },
+  { name: "raw_texts" data_type: TYPE_STRING dims: [1] }
+]
+
+instance_group [{ kind: KIND_GPU count: 1 }]
+parameters { key: "model_version" value { string_value: "multilingual_v2_rnnt" } }
+parameters { key: "max_duration_seconds" value { string_value: "25" } }

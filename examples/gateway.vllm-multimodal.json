@@ -70,6 +70,7 @@
     },
     "max_remote_media_bytes": 209715200,
     "remote_media_timeout": 60,
+    "audio_asr_profile": "",
     "audio_asr_model": "",
     "audio_asr_device": "-1",
     "audio_max_seconds": 600,

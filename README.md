@@ -286,16 +286,18 @@ in `usage.seconds` and decoding diagnostics for each requested segment.
 Timestamped output uses the checkpoint's native audio windows. The profile's
 `chunk_length_s` and `stride_length_s` control transcription without timestamps.
 
-For an ASR ensemble already served by Triton, use `backend: triton_asr`.
-Set `model` to its Triton model name and set its decoded-audio duration limit
-in seconds. For example, an ensemble exported for GigaAM v3 E2E RNNT can use
-this profile. [Upstream ensemble setup](https://github.com/salute-developers/GigaAM/blob/7447938d791c4f3e643386ee22c33777004293a5/triton_scripts/README.md)
+For an ASR model served by Triton, use `backend: triton_asr`. Set `model` to
+the Triton model name and set its decoded-audio duration limit in seconds.
+The [GigaAM-Multilingual-v2 profile](examples/gigaam-multilingual-v2/README.md)
+runs inside Triton with the Python backend and ONNX Runtime CUDA. An ensemble
+exported for GigaAM v3 E2E RNNT can use the profile below.
+[Upstream ensemble setup](https://github.com/salute-developers/GigaAM/blob/7447938d791c4f3e643386ee22c33777004293a5/triton_scripts/README.md)
 
 ```json
 {"gigaam-v3":{"backend":"triton_asr","model":"gigaam_rnnt_onnx","max_duration_seconds":25,"language":"ru"}}
 ```
 
-The ensemble takes mono 16 kHz audio as a rank-one `audio_batch` FP32 tensor,
+The Triton model takes mono 16 kHz audio as a rank-one `audio_batch` FP32 tensor,
 sample counts as a rank-one `audio_lengths` INT64 tensor, and returns one UTF-8
 string per clip in `texts` (BYTES). The gateway supports `json` and `text` for
 this backend. An optional profile `language` lets clients specify that fixed

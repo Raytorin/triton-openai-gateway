@@ -98,6 +98,7 @@ class VllmMediaSettings:
     audio_chunk_length_seconds: float
     audio_stride_length_seconds: float
     temp_dir: Path | None
+    audio_asr_profile: str = ""
 
 
 @dataclass(frozen=True)
@@ -145,6 +146,7 @@ def load_vllm_media_settings(model_path: Path) -> VllmMediaSettings:
     native_audio_limit = _positive_int(
         os.environ.get("VLLM_MULTIMODAL_MAX_AUDIO_SECONDS"), DEFAULT_AUDIO_MAX_SECONDS,
     )
+    audio_asr_profile = configured.get("audio_asr_profile")
 
     return VllmMediaSettings(
         max_model_len=_positive_int(model_json.get("max_model_len"), 8192),
@@ -348,6 +350,7 @@ def load_vllm_media_settings(model_path: Path) -> VllmMediaSettings:
             5.0,
         ),
         temp_dir=Path(temp_dir_value) if temp_dir_value else None,
+        audio_asr_profile=str(audio_asr_profile).strip() if audio_asr_profile is not None else "",
     )
 
 
@@ -517,25 +520,33 @@ def _image_payload_to_item(
 
 def _decode_audio_attachments(
     payloads: Iterable[Any], work_dir: Path, settings: VllmMediaSettings,
+    *, max_clip_seconds: int | None = None,
 ) -> list[np.ndarray]:
-    if not settings.audio_asr_model:
+    if max_clip_seconds is None and not settings.audio_asr_model:
         raise VllmMediaProcessingError(
             "Audio input for a vLLM backend requires VLLM_MEDIA_AUDIO_ASR_MODEL "
             "to point to a local ASR model"
         )
     remaining = settings.audio_max_seconds * AUDIO_SAMPLE_RATE
+    clip_limit = max_clip_seconds * AUDIO_SAMPLE_RATE if max_clip_seconds is not None else None
     decoded = []
     try:
         for index, payload in enumerate(payloads, start=1):
             checkpoint()
             if remaining == 0:
                 raise AudioDurationError
+            max_samples = min(remaining, clip_limit) if clip_limit is not None else remaining
             path = _materialize_payload(payload, "audio", work_dir, index, settings)
             with path.open("rb") as audio_file:
-                samples = decode_audio(audio_file, max_samples=remaining)
+                samples = decode_audio(audio_file, max_samples=max_samples)
             remaining -= samples.size
             decoded.append(samples)
     except AudioDurationError as exc:
+        if clip_limit is not None and clip_limit < remaining:
+            raise VllmMediaProcessingError(
+                f"An audio attachment exceeds the ASR profile limit of {max_clip_seconds} seconds",
+                status_code=413,
+            ) from exc
         raise VllmMediaProcessingError(
             f"Total audio duration exceeds the configured maximum of {settings.audio_max_seconds} seconds",
             status_code=413,

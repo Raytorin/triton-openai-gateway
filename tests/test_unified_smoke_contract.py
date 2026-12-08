@@ -152,11 +152,15 @@ def test_cleanup_kills_stubborn_owned_child_without_touching_other_process(tmp_p
     ready = tmp_path / "child-pid"
     source = (
         "import os, signal, time\n"
+        "from pathlib import Path\n"
         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
         "child = os.fork()\n"
         "if child == 0:\n"
         "    while True: time.sleep(1)\n"
-        f"open({str(ready)!r}, 'w').write(str(child))\n"
+        f"ready = Path({str(ready)!r})\n"
+        "pending = ready.with_suffix('.pending')\n"
+        "pending.write_text(str(child), encoding='ascii')\n"
+        "pending.replace(ready)\n"
         "while True: time.sleep(1)\n"
     )
     owned = subprocess.Popen([sys.executable, "-c", source], start_new_session=True)

@@ -208,6 +208,7 @@ Triton 26.10/vLLM `structured_outputs` для backend `vllm` и
     "pdf_chunk_pages": 2,
     "video_fps": 1.0,
     "video_max_frames": 32,
+    "audio_asr_profile": "",
     "audio_asr_model": "",
     "audio_max_seconds": 600
   }
@@ -223,7 +224,7 @@ Triton 26.10/vLLM `structured_outputs` для backend `vllm` и
 | `pdf_*` | Режим извлечения, rendering, chunking и reduce limits PDF |
 | `pdf_rag` | Опциональная embedding-модель и параметры retrieval |
 | `video_*` | FPS, число кадров, pixel budget и размер чанка |
-| `audio_*` | Локальная ASR-модель, устройство, перекрытие чанков и лимит длительности аудио |
+| `audio_*` | Профиль Triton ASR, параметры локального ASR и лимиты длительности аудио |
 | `max_remote_media_bytes` | Лимит скачивания remote content |
 | `context_compression` | Политика переполнения контекста, rolling summary и fallback |
 | `rerank` | Лимиты выполнения, стратегии после scoring и опциональный SQLite source |
@@ -241,12 +242,26 @@ Triton 26.10/vLLM `structured_outputs` для backend `vllm` и
 контекста по выбранным кадрам, если может проверить параметры видеопроцессора.
 В остальных случаях резерв определяется лимитами кадров и пикселей.
 
-Когда Chat использует локальный ASR, `vllm_multimodal.audio_max_seconds`
+В Chat Completions параметр `vllm_multimodal.audio_asr_profile` выбирает
+псевдоним профиля с `backend: triton_asr` из
+`GATEWAY_AUDIO_TRANSCRIPTION_MODELS`. Для этой чат-модели профиль имеет
+приоритет над `audio_asr_model` и параметрами локального ASR. Gateway
+декодирует каждое аудиовложение в PCM, передаёт его в Triton по gRPC и
+подставляет транскрипцию на место аудио в том же сообщении. Остальные части
+сообщения сохраняют свои позиции. Пустая транскрипция помечается как запись
+без распознанной речи. Chat формирует ответ и начинает SSE после распознавания.
+При неизвестном псевдониме или другом backend запрос с аудио получает HTTP 503.
+[Подключение GigaAM](../examples/gigaam-multilingual-v2/README.ru.md#chat-completions)
+
+Когда Chat распознаёт аудиовложения перед генерацией,
+`vllm_multimodal.audio_max_seconds`
 ограничивает суммарную длительность всех декодированных аудиовложений.
 По умолчанию действует лимит 600 секунд. Переменная
 `VLLM_MEDIA_AUDIO_MAX_SECONDS` имеет приоритет над настройкой модели.
-Верхнюю границу задаёт `VLLM_MULTIMODAL_MAX_AUDIO_SECONDS`. При превышении
-лимита Gateway возвращает HTTP 413 до инференса.
+Верхнюю границу задаёт `VLLM_MULTIMODAL_MAX_AUDIO_SECONDS`. Параметр
+`max_duration_seconds` профиля Triton дополнительно ограничивает каждое
+декодированное аудиовложение. При превышении любого лимита Gateway возвращает
+HTTP 413 до инференса.
 
 ### Гибридные и sparse embeddings
 

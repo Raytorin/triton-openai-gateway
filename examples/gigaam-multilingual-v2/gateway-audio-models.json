@@ -1,0 +1,7 @@
+{
+  "gigaam-multilingual-v2": {
+    "backend": "triton_asr",
+    "model": "gigaam-multilingual-v2",
+    "max_duration_seconds": 25
+  }
+}

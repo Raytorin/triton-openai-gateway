@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Raytorin
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unary Triton transcription for ensembles with a PCM-to-text interface."""
+"""Unary transcription for Triton models with a PCM-to-text interface."""
 
 from typing import BinaryIO
 
@@ -10,14 +10,20 @@ from tritonclient.grpc import InferInput, InferRequestedOutput
 
 from . import triton_client
 from .admission import EngineWork
-from .asr import AUDIO_SAMPLE_RATE, Transcript, decode_audio
+from .asr import AUDIO_SAMPLE_RATE, AudioDurationError, Transcript, decode_audio
 from .audio_models import TritonAudioTranscriptionModel
 from .cpu_work import run_cpu
 from .settings import REQUEST_TIMEOUT_SECONDS
 
 
-def _prepare_inputs(audio_file: BinaryIO, max_duration_seconds: int) -> tuple[list[InferInput], float]:
-    audio = decode_audio(audio_file, max_samples=max_duration_seconds * AUDIO_SAMPLE_RATE)
+def _prepare_inputs(source: BinaryIO | np.ndarray, max_duration_seconds: int) -> tuple[list[InferInput], float]:
+    max_samples = max_duration_seconds * AUDIO_SAMPLE_RATE
+    if isinstance(source, np.ndarray):
+        audio = source
+        if audio.size > max_samples:
+            raise AudioDurationError(f"Decoded audio exceeds {max_duration_seconds} seconds")
+    else:
+        audio = decode_audio(source, max_samples=max_samples)
     lengths = np.array([audio.size], dtype=np.int64)
     audio_input = InferInput("audio_batch", list(audio.shape), "FP32")
     audio_input.set_data_from_numpy(audio)
@@ -26,7 +32,10 @@ def _prepare_inputs(audio_file: BinaryIO, max_duration_seconds: int) -> tuple[li
     return [audio_input, lengths_input], audio.size / AUDIO_SAMPLE_RATE
 
 
-async def transcribe_with_triton(audio_file: BinaryIO, profile: TritonAudioTranscriptionModel) -> Transcript:
+async def transcribe_with_triton(
+    audio_file: BinaryIO | np.ndarray, profile: TritonAudioTranscriptionModel,
+) -> Transcript:
+    """Transcribe an audio file or already decoded mono FP32 PCM at 16 kHz."""
     inputs, duration = await run_cpu(_prepare_inputs, audio_file, profile.max_duration_seconds)
     work = EngineWork(media_bytes=round(duration * AUDIO_SAMPLE_RATE) * np.dtype(np.float32).itemsize)
     async with triton_client.triton_engine_call("audio-transcription", profile.model, "grpc", work=work):
