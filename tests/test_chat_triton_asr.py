@@ -5,27 +5,31 @@
 
 import asyncio
 import base64
+from fractions import Fraction
 from io import BytesIO
 import json
 import socket
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 import wave
 
+import av
 import httpx
 import numpy as np
 import pytest
 from PIL import Image
 from tritonclient.utils import deserialize_bytes_tensor
 
-from gateway import generation, triton_client
+from gateway import generation, triton_client, vllm_media
 from gateway import media_preprocessing
 from gateway.app import app
+from gateway.generation_timeouts import GenerationTimeout
 from test_thinking_budget_http import ANSWER, anyio_backend, endpoint, sse
 
 
 PROFILE = "speech-fixture"
 ASR_MODEL = "standalone_transcriber"
+VIDEO_TRANSCRIPT = "[Video 1 audio transcript]"
 
 
 def wav(seconds, *, rate=16000, channels=1):
@@ -46,6 +50,40 @@ def image():
     }}
 
 
+def video_bytes(seconds=0.3, *, has_audio=True):
+    output = BytesIO()
+    with av.open(output, mode="w", format="mp4") as container:
+        visual = container.add_stream("mpeg4", rate=10)
+        visual.width = visual.height = 64
+        visual.pix_fmt = "yuv420p"
+        if has_audio:
+            rate = 48000
+            track = container.add_stream("aac", rate=rate)
+            track.layout = "stereo"
+        pixels = np.zeros((64, 64, 3), dtype=np.uint8)
+        for _ in range(max(1, int(seconds * 10))):
+            container.mux(visual.encode(av.VideoFrame.from_ndarray(pixels, format="rgb24")))
+        container.mux(visual.encode())
+        if has_audio:
+            phase = np.arange(round(seconds * rate)) * (2 * np.pi * 440 / rate)
+            tone = (0.125 * np.sin(phase)).astype(np.float32)
+            frame = av.AudioFrame.from_ndarray(np.stack((tone, tone)), format="fltp", layout="stereo")
+            frame.sample_rate = rate
+            frame.time_base = Fraction(1, rate)
+            frame.pts = 0
+            container.mux(track.encode(frame))
+            container.mux(track.encode())
+    return output.getvalue()
+
+
+def video(url):
+    return {"type": "video_url", "video_url": {"url": url}}
+
+
+def video_data_uri(data):
+    return "data:video/mp4;base64," + base64.b64encode(data).decode("ascii")
+
+
 def text(text):
     return {"type": "text", "text": text}
 
@@ -54,7 +92,8 @@ def asr_result(text):
     return SimpleNamespace(as_numpy=lambda name: np.array([text.encode()], dtype=object) if name == "texts" else None)
 
 
-def configure(monkeypatch, endpoint, *, profile=PROFILE, max_clip_seconds=1, max_total_seconds=3, registry=None):
+def configure(monkeypatch, endpoint, *, profile=PROFILE, max_clip_seconds=1, max_total_seconds=3, registry=None,
+              video_audio_transcription=None):
     for name in ("VLLM_MEDIA_AUDIO_MAX_SECONDS", "VLLM_MEDIA_AUDIO_ASR_MODEL"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("GATEWAY_AUDIO_TRANSCRIPTION_MODELS", json.dumps(registry if registry is not None else {
@@ -69,10 +108,44 @@ def configure(monkeypatch, endpoint, *, profile=PROFILE, max_clip_seconds=1, max
         "media_history_mode": "all",
         "focus_current_media": False,
     }
+    if video_audio_transcription is not None:
+        data["vllm_multimodal"]["video_audio_transcription"] = video_audio_transcription
     path.write_text(json.dumps(data))
     infer = AsyncMock(return_value=asr_result("Recognized transcript."))
     monkeypatch.setattr(endpoint.client, "infer", infer, raising=False)
     return infer
+
+
+def enable_video_context_probe(endpoint, *, video_limit=1):
+    model_path = endpoint.path / "model.json"
+    model = json.loads(model_path.read_text())
+    model.update(model=str(endpoint.path), limit_mm_per_prompt={"video": video_limit})
+    model_path.write_text(json.dumps(model))
+
+    config_path = endpoint.path / "config.json"
+    config = json.loads(config_path.read_text())
+    config["vision_config"] = {"patch_size": 16, "spatial_merge_size": 2, "temporal_patch_size": 2}
+    config_path.write_text(json.dumps(config))
+    (endpoint.path / "video_preprocessor_config.json").write_text(json.dumps({
+        "video_processor_type": "Qwen3VLVideoProcessor",
+        "size": {"shortest_edge": 131072, "longest_edge": 786432},
+    }))
+
+
+def capture_wires(monkeypatch, endpoint):
+    wires = []
+    stream_infer = endpoint.client.stream_infer
+
+    def capture(requests, **kwargs):
+        async def record_requests():
+            async for wire in requests:
+                wires.append({item.name(): item for item in wire["inputs"]})
+                yield wire
+
+        return stream_infer(record_requests(), **kwargs)
+
+    monkeypatch.setattr(endpoint.client, "stream_infer", capture)
+    return wires
 
 
 async def chat(messages, *, stream=False):
@@ -138,18 +211,7 @@ async def test_chat_keeps_image_on_native_wire_when_audio_transcription_is_empty
     infer = configure(monkeypatch, endpoint)
     infer.return_value = asr_result("")
     monkeypatch.setattr(generation, "validate_vision", lambda *_args, **_kwargs: None)
-    wires = []
-    stream_infer = endpoint.client.stream_infer
-
-    def capture(requests, **kwargs):
-        async def record_requests():
-            async for wire in requests:
-                wires.append({item.name(): item for item in wire["inputs"]})
-                yield wire
-
-        return stream_infer(record_requests(), **kwargs)
-
-    monkeypatch.setattr(endpoint.client, "stream_infer", capture)
+    wires = capture_wires(monkeypatch, endpoint)
     visual = image()
     response = await chat([{"role": "user", "content": [text("Describe this."), wav(0.25), visual]}])
 
@@ -161,6 +223,236 @@ async def test_chat_keeps_image_on_native_wire_when_audio_transcription_is_empty
     image_payload, = deserialize_bytes_tensor(wire["image"]._get_content())
     assert json.loads(image_payload)["data"] == visual["image_url"]["url"].split(",", 1)[1]
     assert "[Audio transcript: no speech recognized]" in endpoint.client.records[0]["prompt"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("remote", [False, True], ids=["inline", "remote"])
+async def test_chat_transcribes_video_sound_and_preserves_native_video(endpoint, monkeypatch, remote):
+    infer = configure(monkeypatch, endpoint, video_audio_transcription=True)
+    enable_video_context_probe(endpoint)
+    wires = capture_wires(monkeypatch, endpoint)
+    clip = video_bytes()
+    video_url = "https://media.example/clip.mp4" if remote else video_data_uri(clip)
+
+    def download(source, destination, _settings):
+        assert source == video_url
+        destination.write_bytes(clip)
+
+    download_mock = Mock(side_effect=download)
+    monkeypatch.setattr(media_preprocessing, "_download_remote_media", download_mock)
+    response = await chat([{"role": "user", "content": [
+        text("before-clip"), video(video_url), text("after-clip"),
+    ]}], stream=remote)
+
+    assert response.status_code == 200, response.text
+    infer.assert_awaited_once()
+    assert infer.await_args.kwargs["model_name"] == ASR_MODEL
+    audio, lengths = infer.await_args.kwargs["inputs"]
+    assert (audio.name(), audio.datatype()) == ("audio_batch", "FP32")
+    count, = np.frombuffer(lengths._get_content(), dtype=np.int64).tolist()
+    assert 4700 <= count <= 4900
+    assert audio.shape() == [count]
+    assert np.frombuffer(audio._get_content(), dtype=np.float32).any()
+
+    wire, = wires
+    assert "audio" not in wire
+    envelope, = deserialize_bytes_tensor(wire["video"]._get_content())
+    assert base64.b64decode(json.loads(envelope)["data"]) == clip
+    media_parameters, = deserialize_bytes_tensor(wire["media_parameters"]._get_content())
+    assert json.loads(media_parameters)["media_order"] == ["video"]
+    prompt = endpoint.client.records[0]["prompt"]
+    ordinals = [prompt.index(value) for value in (
+        "before-clip", "<|video_pad|>", VIDEO_TRANSCRIPT, "Recognized transcript.", "after-clip",
+    )]
+    assert sorted(ordinals) == ordinals
+    assert download_mock.call_count == int(remote)
+    if remote:
+        packets = sse(response)
+        assert "".join(packet["choices"][0]["delta"].get("content", "") for packet in packets) == ANSWER
+        assert packets[-1]["choices"][0]["finish_reason"] == "stop"
+    else:
+        assert response.json()["choices"][0]["message"]["content"] == ANSWER
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("enabled", "has_audio"), [(True, False), (None, True)], ids=["silent", "opt-out"])
+async def test_chat_accepts_video_without_using_asr(endpoint, monkeypatch, enabled, has_audio):
+    infer = configure(monkeypatch, endpoint, video_audio_transcription=enabled)
+    wires = capture_wires(monkeypatch, endpoint)
+    clip = video_bytes(has_audio=has_audio)
+    response = await chat([{"role": "user", "content": [text("Describe the clip."), video(video_data_uri(clip))]}])
+
+    assert response.status_code == 200, response.text
+    infer.assert_not_awaited()
+    assert "<|video_pad|>" in endpoint.client.records[0]["prompt"]
+    assert VIDEO_TRANSCRIPT not in endpoint.client.records[0]["prompt"]
+    wire, = wires
+    envelope, = deserialize_bytes_tensor(wire["video"]._get_content())
+    assert base64.b64decode(json.loads(envelope)["data"]) == clip
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("attach_latest", [False, True], ids=["text-followup", "new-video"])
+async def test_chat_transcribes_only_video_from_latest_user_turn(endpoint, monkeypatch, attach_latest):
+    infer = configure(monkeypatch, endpoint, video_audio_transcription=True)
+    enable_video_context_probe(endpoint, video_limit=2)
+    wires = capture_wires(monkeypatch, endpoint)
+    history = video_bytes(0.55)
+    current = video_bytes(0.3)
+    latest = [text("Follow-up question.")]
+    if attach_latest:
+        latest.append(video(video_data_uri(current)))
+    response = await chat([
+        {"role": "user", "content": [text("Earlier context."), video(video_data_uri(history))]},
+        {"role": "assistant", "content": "Earlier response."},
+        {"role": "user", "content": latest},
+    ])
+
+    assert response.status_code == 200, response.text
+    assert infer.await_count == int(attach_latest)
+    prompt = endpoint.client.records[0]["prompt"]
+    assert prompt.count(VIDEO_TRANSCRIPT) == int(attach_latest)
+    if attach_latest:
+        assert 4700 <= infer.await_args.kwargs["inputs"][0].shape()[0] <= 4900
+        assert prompt.index("Follow-up question.") < prompt.index(VIDEO_TRANSCRIPT)
+    wire, = wires
+    envelopes = deserialize_bytes_tensor(wire["video"]._get_content())
+    actual = [base64.b64decode(json.loads(payload)["data"]) for payload in envelopes]
+    assert actual == ([history, current] if attach_latest else [history])
+
+
+@pytest.mark.anyio
+async def test_chat_video_frame_fallback_uses_original_visual_instruction(endpoint, monkeypatch):
+    infer = configure(monkeypatch, endpoint, video_audio_transcription=True)
+    monkeypatch.setattr(generation.registry, "get_backend", lambda *_: "vllm")
+    monkeypatch.setenv("VLLM_MEDIA_VIDEO_MAX_FRAMES", "1")
+    wires = capture_wires(monkeypatch, endpoint)
+    instruction = "Describe the colors on screen."
+    response = await chat([{"role": "user", "content": [
+        text(instruction), video(video_data_uri(video_bytes())),
+    ]}])
+
+    assert response.status_code == 200, response.text
+    infer.assert_awaited_once()
+    visual_wire, final_wire = wires
+    assert "image" in visual_wire and "video" not in visual_wire
+    assert not {"image", "video", "audio"} & final_wire.keys()
+    visual_prompt, final_prompt = [call["prompt"] for call in endpoint.client.records]
+    assert f"User request: {instruction}" in visual_prompt
+    assert VIDEO_TRANSCRIPT not in visual_prompt
+    assert "Recognized transcript." not in visual_prompt
+    assert final_prompt.count(VIDEO_TRANSCRIPT) == 1
+    assert final_prompt.count("Recognized transcript.") == 1
+    assert response.json()["choices"][0]["message"]["content"] == ANSWER
+
+
+@pytest.mark.anyio
+async def test_video_audio_is_split_by_asr_profile_and_transcript_keeps_segment_order(endpoint, monkeypatch):
+    infer = configure(monkeypatch, endpoint, video_audio_transcription=True,
+                      max_clip_seconds=1, max_total_seconds=2)
+    infer.side_effect = [asr_result("First segment."), asr_result("Second segment.")]
+    clip = video_bytes(1.5)
+    response = await chat([{"role": "user", "content": [video(video_data_uri(clip))]}])
+
+    assert response.status_code == 200, response.text
+    assert infer.await_count == 2
+    first, second = [call.kwargs["inputs"][0].shape()[0] for call in infer.await_args_list]
+    assert max(first, second) <= 16000 and 23900 <= first + second <= 24100
+    prompt = endpoint.client.records[0]["prompt"]
+    assert prompt.count(VIDEO_TRANSCRIPT) == 1
+    assert prompt.index(VIDEO_TRANSCRIPT) < prompt.index("First segment.") < prompt.index("Second segment.")
+
+
+@pytest.mark.anyio
+async def test_video_audio_just_over_clip_limit_avoids_a_too_short_tail(endpoint, monkeypatch):
+    infer = configure(monkeypatch, endpoint, video_audio_transcription=True,
+                      max_clip_seconds=1, max_total_seconds=2)
+    samples = np.arange(16001, dtype=np.float32) / 16001
+    monkeypatch.setattr(vllm_media, "decode_audio", lambda *_args, **_kwargs: samples)
+    clips = []
+
+    async def transcribe(*, inputs, **_kwargs):
+        pcm = np.frombuffer(inputs[0]._get_content(), dtype=np.float32)
+        if pcm.size < 320:  # GigaAM's frontend window (n_fft).
+            raise ValueError("ASR clip is shorter than the frontend window")
+        clips.append(pcm)
+        return asr_result(f"Segment {len(clips)}.")
+
+    infer.side_effect = transcribe
+    response = await chat([{"role": "user", "content": [video(video_data_uri(video_bytes()))]}])
+
+    assert response.status_code == 200, response.text
+    assert len(clips) == 2
+    assert all(320 <= clip.size <= 16000 for clip in clips)
+    np.testing.assert_array_equal(np.concatenate(clips), samples)
+    prompt = endpoint.client.records[0]["prompt"]
+    assert prompt.index("Segment 1.") < prompt.index("Segment 2.")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("duration", "attach_audio"), [(1.5, False), (0.75, True)],
+                         ids=["video-alone", "combined-audio"])
+async def test_video_audio_counts_against_shared_audio_duration_before_any_inference(
+    endpoint, monkeypatch, duration, attach_audio,
+):
+    infer = configure(monkeypatch, endpoint, video_audio_transcription=True,
+                      max_clip_seconds=1, max_total_seconds=1)
+    content = [video(video_data_uri(video_bytes(duration)))]
+    if attach_audio:
+        content.insert(0, wav(0.35))
+    response = await chat([{"role": "user", "content": content}], stream=True)
+
+    assert response.status_code == 413, response.text
+    assert response.headers["content-type"].startswith("application/json")
+    infer.assert_not_awaited()
+    assert endpoint.client.records == []
+
+
+@pytest.mark.anyio
+async def test_inline_video_audio_respects_per_file_limit_before_inference(endpoint, monkeypatch):
+    infer = configure(monkeypatch, endpoint, video_audio_transcription=True)
+    clip = video_bytes()
+    monkeypatch.setenv("VLLM_MULTIMODAL_MAX_MEDIA_BYTES", str(len(clip) - 1))
+    response = await chat([{"role": "user", "content": [video(video_data_uri(clip))]}])
+
+    assert response.status_code == 413, response.text
+    infer.assert_not_awaited()
+    assert endpoint.client.records == []
+
+
+@pytest.mark.anyio
+async def test_video_asr_timeout_fails_before_chat_generation_and_sse_headers(endpoint, monkeypatch):
+    infer = configure(monkeypatch, endpoint, video_audio_transcription=True)
+    infer.side_effect = GenerationTimeout("request_timeout")
+    response = await chat([{"role": "user", "content": [video(video_data_uri(video_bytes()))]}], stream=True)
+
+    assert response.status_code == 504, response.text
+    assert response.json()["error"]["code"] == "generation_timeout"
+    infer.assert_awaited_once()
+    assert endpoint.client.records == []
+
+
+@pytest.mark.anyio
+async def test_video_asr_stage_deadline_cancels_inference(endpoint, monkeypatch):
+    infer = configure(monkeypatch, endpoint, video_audio_transcription=True)
+    monkeypatch.setattr(vllm_media, "REQUEST_TIMEOUT_SECONDS", 0.2)
+    cancelled = asyncio.Event()
+
+    async def stall(**_kwargs):
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    infer.side_effect = stall
+    messages = [{"role": "user", "content": [video(video_data_uri(video_bytes()))]}]
+    response = await asyncio.wait_for(chat(messages, stream=True), timeout=2)
+
+    assert response.status_code == 504, response.text
+    assert response.json()["error"]["code"] == "generation_timeout"
+    infer.assert_awaited_once()
+    assert cancelled.is_set()
+    assert endpoint.client.records == []
 
 
 @pytest.mark.anyio

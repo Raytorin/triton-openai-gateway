@@ -545,10 +545,14 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
         )
     conversation = strip_gateway_metadata(conversation)
 
-    use_triton_asr = (
-        backend in {"vllm", "vllm_multimodal"}
-        and bool(request_media.audios)
-        and bool(media_settings.audio_asr_profile)
+    can_use_triton_asr = backend in {"vllm", "vllm_multimodal"}
+    video_message = None
+    if can_use_triton_asr and media_settings.video_audio_transcription and request_media.videos:
+        latest_user = next((message for message in reversed(conversation) if message.get("role") == "user"), None)
+        if latest_user is not None and extract_media_payloads([latest_user]).videos:
+            video_message = latest_user
+    use_triton_asr = can_use_triton_asr and (
+        bool(request_media.audios and media_settings.audio_asr_profile) or video_message is not None
     )
     media_for_preprocessing = (
         replace(request_media, audios=[], order=[kind for kind in request_media.order if kind != "audio"])
@@ -564,9 +568,14 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
             validate_vision(model_path)
             check_vision_policy = False
 
+    visual_instructions = conversation if video_message is not None else None
     if use_triton_asr:
         with _observe_media_processing(request.model, "audio"):
-            conversation = await transcribe_chat_audio(conversation, request_media.audios, media_settings)
+            conversation = await transcribe_chat_audio(
+                conversation, model_path, request_media, media_settings, video_message=video_message,
+            )
+        if video_message is not None:
+            media_for_preprocessing = await run_cpu(extract_media_payloads, conversation)
 
     if prepare_media:
         media_kind = "pdf" if request_media.pdfs else (
@@ -604,6 +613,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
                 sampling_parameters,
                 settings=media_settings,
                 pdf_embedding=pdf_embedding,
+                instruction_conversation=visual_instructions,
             )
 
     conversation = add_system_instruction(
