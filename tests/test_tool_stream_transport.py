@@ -128,13 +128,13 @@ def test_tool_argument_deltas_do_not_resanitize_unchanged_prose(monkeypatch):
         source_for(monkeypatch, [prose, '<tool_call>{"name":"lookup","arguments":{"query":"',
                                 *["x"] * 30, '"}}</tool_call>'])
         rescans = []
-        original = tc.sanitize_generated_text
+        original = tc.trim_completion_at_marker
 
         def count_flush(text):
             rescans.append(len(text))
             return original(text)
 
-        monkeypatch.setattr(tc, "sanitize_generated_text", count_flush)
+        monkeypatch.setattr(tc, "trim_completion_at_marker", count_flush)
         payloads = [payload async for frame in stream_for("grpc") if (payload := decode(frame))]
         deltas = [payload["choices"][0]["delta"] for payload in payloads]
         assert "".join(delta.get("content", "") for delta in deltas) == prose

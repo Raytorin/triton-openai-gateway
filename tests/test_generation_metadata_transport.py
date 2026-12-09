@@ -80,6 +80,78 @@ def chat_request():
 
 
 @run_async
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/responses"])
+@pytest.mark.parametrize("stream,includes_prompt,framing", [
+    (False, False, None),
+    (False, True, None),
+    (True, False, None),
+    (True, True, "delta"),
+    (True, True, "cumulative"),
+])
+async def test_generation_treats_prompt_echo_as_an_explicit_wire_setting(
+    monkeypatch, tmp_path, route, stream, includes_prompt, framing,
+):
+    import gateway.app as gateway_app
+    from gateway import generation
+
+    generated = "hi assistant is a role.\nuser\nFirst line\nassistant\nSecond line." + " " * 64
+    marker = "<|im_end|>"
+    (tmp_path / "model.json").write_text('{"max_model_len":1024}')
+    config = {"includes_prompt": includes_prompt}
+    if framing:
+        config["stream_framing"] = framing
+    (tmp_path / "gateway.json").write_text(json.dumps({"generation": config}))
+
+    async def reply(_model, prompt, _sampling):
+        assert generated.startswith(prompt)
+        return (prompt if includes_prompt else "") + generated + marker
+
+    async def handler(request):
+        if request.method == "GET":
+            return httpx.Response(503)
+        prompt = json.loads(request.content)["text_input"]
+        assert generated.startswith(prompt)
+        if framing == "cumulative":
+            packets = [prompt[:4], prompt + generated, prompt + generated + marker]
+        elif includes_prompt:
+            packets = [prompt[:4], prompt[4:] + generated, marker]
+        else:
+            packets = [generated, marker]
+        body = "".join("data: " + json.dumps({"text_output": packet}) + "\n\n" for packet in packets)
+        return httpx.Response(200, text=body)
+
+    monkeypatch.setattr(gateway_app.registry, "resolve", lambda _model: tmp_path)
+    monkeypatch.setattr(gateway_app.registry, "validate_route", lambda *_args: None)
+    monkeypatch.setattr(gateway_app.registry, "get_backend", lambda _model: None)
+    monkeypatch.setattr(gateway_app.registry, "get_tokenizer_async", AsyncMock(return_value=(FakeTokenizer(), tmp_path)))
+    monkeypatch.setattr(generation, "call_triton", reply)
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(handler)) as upstream,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=gateway_app.app), base_url="http://test") as api,
+    ):
+        monkeypatch.setattr(tc, "get_http_client", lambda: upstream)
+        body = {"model": "echo-fixture", "stream": stream}
+        if route.endswith("/responses"):
+            body.update(input="hi", max_output_tokens=100)
+        else:
+            body.update(messages=[{"role": "user", "content": "hi"}], max_tokens=100)
+        response = await api.post(route, json=body)
+
+    assert response.status_code == 200, response.text
+    if stream:
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+        if route.endswith("/responses"):
+            actual = "".join(event["delta"] for event in events if event["type"] == "response.output_text.delta")
+        else:
+            actual = "".join(event["choices"][0]["delta"].get("content", "") for event in events)
+    elif route.endswith("/responses"):
+        actual = response.json()["output"][0]["content"][0]["text"]
+    else:
+        actual = response.json()["choices"][0]["message"]["content"]
+    assert actual == generated
+
+
+@run_async
 async def test_nonstream_empty_eos_preserves_facts_and_requests_metadata():
     client = Client([Result(metadata=envelope())])
     with patch.object(tc, "get_grpc_client", AsyncMock(return_value=client)):
