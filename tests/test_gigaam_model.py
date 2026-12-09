@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from importlib.util import module_from_spec, spec_from_file_location
+import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -61,7 +62,7 @@ def backend(monkeypatch):
             output_tensors=output_tensors, error=error,
         ),
         MetricFamily=MetricFamily,
-        Logger=SimpleNamespace(log_warn=warnings.append),
+        Logger=SimpleNamespace(log_info=lambda _message: None, log_warn=warnings.append),
     )
     monkeypatch.setitem(sys.modules, "triton_python_backend_utils", utils)
     spec = spec_from_file_location("gigaam_example", EXAMPLE / "1/model.py")
@@ -178,6 +179,52 @@ def test_model_requires_cuda_graph_assignment_in_the_encoder(backend):
     cpu_session = SimpleNamespace(get_provider_graph_assignment_info=lambda: [cpu])
     with pytest.raises(RuntimeError, match="encoder has no graph nodes"):
         module.cuda_assignment_counts({"encoder": cpu_session, "advance": cpu_session})
+
+
+def test_cpu_instance_initializes_both_graphs_without_cuda(backend, monkeypatch):
+    module, _ = backend
+    model = module.TritonPythonModel()
+    threads = []
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
+        set_num_threads=threads.append, inference_mode=lambda: (lambda fn: fn),
+    ))
+    runtime = EXAMPLE / "1/runtime"
+    monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace(
+        __file__=str(runtime / "onnxruntime/__init__.py"),
+        get_available_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"],
+    ))
+    devices = []
+    preprocessor = SimpleNamespace(to=lambda device: devices.append(device) or preprocessor, eval=lambda: preprocessor)
+    monkeypatch.setitem(sys.modules, "hydra.utils", SimpleNamespace(instantiate=lambda _cfg: preprocessor))
+    session = SimpleNamespace(get_providers=lambda: ["CPUExecutionProvider"])
+
+    def load(graph_dir, version, *, provider, num_threads):
+        assert graph_dir == EXAMPLE / "1/graphs"
+        assert version == "test_version"
+        assert provider == "CPUExecutionProvider"
+        assert num_threads == 2
+        return {"encoder": session, "advance": session}, SimpleNamespace(
+            preprocessor=SimpleNamespace(n_fft=320, sample_rate=16_000),
+            onnx_default_language="auto", language_conditioning=SimpleNamespace(languages=["ru"]),
+        )
+
+    monkeypatch.setitem(sys.modules, "gigaam.onnx_utils", SimpleNamespace(
+        load_onnx=load, infer_onnx=lambda *_args, **_kwargs: {"e2e": ["Test."], "raw": ["test"]},
+    ))
+    model.initialize({
+        "model_instance_kind": "CPU", "model_instance_device_id": "0",
+        "model_name": "speech", "model_version": "1", "model_instance_name": "speech-cpu",
+        "model_config": json.dumps({"parameters": {
+            "model_version": {"string_value": "test_version"},
+            "max_duration_seconds": {"string_value": "25"},
+        }}),
+    })
+
+    assert threads == [2]
+    assert devices == ["cpu"]
+    (response,) = model.execute([request(np.zeros(640, dtype=np.float32))])
+    assert [tensor.value[0] for tensor in response.output_tensors] == [b"Test.", b"test"]
 
 
 def test_example_profile_and_triton_config_agree_on_the_audio_contract():
