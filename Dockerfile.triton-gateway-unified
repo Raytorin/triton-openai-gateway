@@ -9,7 +9,7 @@ COPY docker/unified/assemble-native.py /tmp/assemble-native.py
 RUN python3 /tmp/assemble-native.py --output /unified-root
 
 FROM ${OS_IMAGE} AS unified
-ARG GATEWAY_VERSION=0.8.0
+ARG GATEWAY_VERSION=0.9.0
 ARG TRITON_IMAGE
 ARG OS_IMAGE
 LABEL org.opencontainers.image.title="Triton OpenAI Gateway" \

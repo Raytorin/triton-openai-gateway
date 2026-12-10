@@ -68,10 +68,9 @@ For an image, send `"messages": [{"role":"user","content":[{"type":"image_url","
 
 ## FRIDA joint embeddings
 
-A separate, qualified vLLM build is required to run the upstream FRIDA adapter.
-The stock vLLM 0.31 and the gateway's locked vLLM 0.32 build are outside this
-runtime requirement. The latter lacks the batched token embedding head called
-by upstream FRIDA. Use the two FRIDA 0.1.0 packages from commit
+The upstream FRIDA adapter requires a qualified vLLM build with the batched
+token embedding head that it calls. Classic's stock vLLM 0.31 falls outside
+that requirement. Use the two FRIDA 0.1.0 packages from commit
 [`eaceecb3c1ce679889a87e42dcbc277e3cd4f850`](https://github.com/ai-forever/FRIDA/tree/eaceecb3c1ce679889a87e42dcbc277e3cd4f850/embeddings/v2/inference)
 as a qualification reference. The authors validated against vLLM commit
 [`b7186d137addf271d4dd24c8d73c9985437baddc`](https://github.com/vllm-project/vllm/commit/b7186d137addf271d4dd24c8d73c9985437baddc).
