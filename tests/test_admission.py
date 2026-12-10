@@ -129,6 +129,45 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
             await lease.release()
             await lease.release()
 
+    async def test_cancelled_release_returns_all_slots_before_propagating_cancellation(self):
+        controller = AdmissionController()
+        policy = AdmissionPolicy(GatePolicy(1, 0, 1), GatePolicy(1, 0, 1))
+        with patch("gateway.admission.load_admission_policy", return_value=policy):
+            first = await controller.acquire("chat", "model-a", None)
+            async with controller._condition:
+                cleanup = asyncio.create_task(first.release())
+                await asyncio.sleep(0)
+                cleanup.cancel()
+                await asyncio.sleep(0)
+                cleanup.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await cleanup
+            next_request = await controller.acquire("chat", "model-a", None)
+            await next_request.release()
+
+    async def test_engine_charges_compute_and_media_budgets_independently(self):
+        from gateway.admission import EngineWork
+
+        controller = AdmissionController()
+        with patch.dict("os.environ", {
+            "GATEWAY_ENGINE_MAX_INFLIGHT_REQUESTS": "4",
+            "GATEWAY_ENGINE_MAX_INFLIGHT_TOKENS": "10",
+            "GATEWAY_ENGINE_MAX_INFLIGHT_MEDIA_BYTES": "100",
+            "GATEWAY_ENGINE_MAX_QUEUE_SIZE": "0",
+        }, clear=True):
+            first = await controller.acquire_engine("shared", work=EngineWork(tokens=8, media_bytes=50))
+            try:
+                for work in (EngineWork(tokens=3), EngineWork(tokens=1, media_bytes=51)):
+                    with self.assertRaises(HTTPException) as rejected:
+                        await controller.acquire_engine("shared", work=work)
+                    self.assertEqual(rejected.exception.status_code, 429)
+                fitting = await controller.acquire_engine("shared", work=EngineWork(tokens=2, media_bytes=50))
+                await fitting.release()
+            finally:
+                await first.release()
+            full = await controller.acquire_engine("shared", work=EngineWork(tokens=10, media_bytes=100))
+            await full.release()
+
 
 if __name__ == "__main__":
     unittest.main()

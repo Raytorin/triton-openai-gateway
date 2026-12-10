@@ -21,9 +21,12 @@ def compose_inputs(base_manifest, overlay_lock, overlay_inputs, triton_image, ru
         raise RuntimeError("Copied base inputs SHA256 does not match the gateway overlay")
     if json.loads(Path(base_inputs).read_text()) != base["inputs"]:
         raise RuntimeError("Actual donor runtime inputs differ from the pinned base inputs")
-    return {"base_runtime": base["inputs"], "base_content_sha256": base["derived_content_sha256"],
-            "overlay_sha256": digest, "overlay": overlay, "triton_image": triton_image,
-            "runtime_image": runtime_image, "os_image": os_image}
+    result = {"base_runtime": base["inputs"], "base_content_sha256": base["derived_content_sha256"],
+              "overlay_sha256": digest, "overlay": overlay, "triton_image": triton_image,
+              "os_image": os_image}
+    if runtime_image is not None:
+        result["runtime_image"] = runtime_image
+    return result
 
 
 def main():
@@ -34,7 +37,7 @@ def main():
     parser.add_argument("--overlay-lock", type=Path, required=True)
     parser.add_argument("--overlay-inputs", type=Path, required=True)
     parser.add_argument("--triton-image", required=True)
-    parser.add_argument("--runtime-image", required=True)
+    parser.add_argument("--runtime-image")
     parser.add_argument("--os-image", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()

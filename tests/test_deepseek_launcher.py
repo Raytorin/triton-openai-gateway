@@ -155,9 +155,10 @@ real=importlib.util.module_from_spec(spec);spec.loader.exec_module(real)
 ENV_ROOT=Path(sys.base_prefix)
 CUDA_ROOT=Path({str(tmp_path/'cuda')!r})
 real.validate_native_maps(ENV_ROOT,CUDA_ROOT)
-def bootstrap(**kwargs): return {{}}
+def current_runtime_roots(): return ENV_ROOT, CUDA_ROOT
+def bootstrap(*args, **kwargs): return {{}}
 def validate_module_origins(root): return {{}}
-def validate_native_maps(): return real.validate_native_maps(ENV_ROOT,CUDA_ROOT)
+def validate_native_maps(root, cuda): return real.validate_native_maps(root, cuda)
 ''')
     (shared/'model.py').write_text(f'import ctypes\nhandle=ctypes.CDLL({str(library)!r})\nclass TritonPythonModel: pass\n')
     (backend/'policy.py').write_text('class GenerationOnlyModel: pass\n')

@@ -1,12 +1,17 @@
+import asyncio
 import json
 import os
 import tempfile
+import threading
 import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from fastapi import HTTPException
+
+from gateway.cpu_work import checkpoint
 from gateway.media_preprocessing import (
     VllmMediaProcessingError,
     _validate_remote_url,
@@ -18,6 +23,7 @@ from gateway.vllm_media import (
     _build_pdf_text_chunks,
     _conversation_with_media_evidence,
     _is_document_summary_request,
+    _path_as_base64,
     _retrieve_pdf_text_chunks,
     _split_text,
     has_extended_vllm_media,
@@ -70,6 +76,19 @@ class VllmMediaTests(unittest.TestCase):
         self.assertEqual(0, indices[0])
         self.assertEqual(299, indices[-1])
         self.assertEqual(sorted(set(indices)), indices)
+
+    def test_video_audio_transcription_requires_a_model_profile_opt_in(self):
+        with tempfile.TemporaryDirectory() as directory:
+            model_path = Path(directory)
+            config = model_path / "gateway.json"
+            self.assertFalse(load_vllm_media_settings(model_path).video_audio_transcription)
+
+            config.write_text('{"vllm_multimodal":{"video_audio_transcription":true}}', encoding="utf-8")
+            self.assertTrue(load_vllm_media_settings(model_path).video_audio_transcription)
+
+            config.write_text('{"vllm_multimodal":{"video_audio_transcription":"true"}}', encoding="utf-8")
+            with self.assertRaisesRegex(VllmMediaProcessingError, "video_audio_transcription must be a boolean"):
+                load_vllm_media_settings(model_path)
 
     def test_model_image_limit_caps_pdf_and_video_chunks(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -302,6 +321,40 @@ class VllmMediaOrchestrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, len(selected))
         self.assertIn("12 месяцев", selected[0].text)
 
+    async def test_pdf_retrieval_cancels_sibling_inference_on_engine_overload(self):
+        running = asyncio.Event()
+        finished = asyncio.Event()
+        unblock = asyncio.Event()
+
+        async def embed(_model, value, _dimensions):
+            if value == "question":
+                return [1.0], 1
+            if value == "overload":
+                await running.wait()
+                raise HTTPException(429, "Engine queue full")
+            running.set()
+            try:
+                await unblock.wait()
+                return [1.0], 1
+            finally:
+                finished.set()
+
+        with tempfile.TemporaryDirectory() as directory:
+            settings = load_vllm_media_settings(Path(directory))
+        with patch("gateway.triton_client.call_triton_embeddings", side_effect=embed):
+            try:
+                with self.assertRaises(HTTPException) as error:
+                    await _retrieve_pdf_text_chunks(
+                        [("page 1", "overload"), ("page 2", "waiting")],
+                        "question",
+                        PdfEmbeddingContext("pdf-overload-fixture"),
+                        settings,
+                    )
+                self.assertEqual(429, error.exception.status_code)
+                self.assertTrue(finished.is_set())
+            finally:
+                unblock.set()
+
     async def test_native_remote_media_is_materialized_before_backend(self):
         media = MediaPayloadsStub(
             images=[MediaPayloadStub("https://example.test/image.png", "image/remote-url", "png")],
@@ -327,6 +380,89 @@ class VllmMediaOrchestrationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual("aW1hZ2UtYnl0ZXM=", result.images[0].data)
         self.assertEqual("png", result.images[0].format)
+
+    async def test_native_remote_downloads_share_wire_budget_with_inline_media(self):
+        inline = MediaPayloadStub("YQ==", "image/png", "png")
+        remotes = [
+            MediaPayloadStub("https://example.test/one.mp4", "video/remote-url", "mp4"),
+            MediaPayloadStub("https://example.test/two.wav", "audio/remote-url", "wav"),
+        ]
+        media = MediaPayloadsStub([inline], [remotes[0]], [remotes[1]], [], ["image", "video", "audio"])
+        overhead = sum(
+            len(json.dumps({"data": "", "mime_type": payload.mime_type, "format": payload.format}))
+            for payload in [inline, *remotes]
+        )
+        download_limits = []
+
+        def materialize(_payload, media_type, work_dir, _index, settings):
+            download_limits.append(settings.max_remote_media_bytes)
+            path = work_dir / media_type
+            path.write_bytes(b"123456" if media_type == "video" else b"1234")
+            return path
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, {"VLLM_MULTIMODAL_MAX_REQUEST_BYTES": str(overhead + 16)}),
+            patch("gateway.vllm_media._materialize_payload", side_effect=materialize),
+            patch("gateway.vllm_media._path_as_base64", wraps=_path_as_base64) as encode,
+        ):
+            with self.assertRaises(VllmMediaProcessingError) as error:
+                await materialize_native_remote_media(Path(directory), media)
+
+        self.assertEqual(error.exception.status_code, 413)
+        self.assertEqual(download_limits, [9, 3])
+        self.assertEqual(encode.call_count, 1)
+
+    async def test_native_inline_wire_budget_accepts_exact_boundary(self):
+        image = MediaPayloadStub("YQ==", "image/png", "png")
+        media = MediaPayloadsStub([image], [], [], [], ["image"])
+        size = len(json.dumps({"data": image.data, "mime_type": image.mime_type, "format": image.format}))
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict(os.environ, {"VLLM_MULTIMODAL_MAX_REQUEST_BYTES": str(size)}):
+                self.assertIs(await materialize_native_remote_media(Path(directory), media), media)
+            with patch.dict(os.environ, {"VLLM_MULTIMODAL_MAX_REQUEST_BYTES": str(size - 1)}):
+                with self.assertRaises(VllmMediaProcessingError) as error:
+                    await materialize_native_remote_media(Path(directory), media)
+            self.assertEqual(error.exception.status_code, 413)
+
+    async def test_cancel_waits_for_native_media_worker_before_removing_files(self):
+        media = MediaPayloadsStub(
+            [MediaPayloadStub("https://example.test/image.png", "image/remote-url", "png")],
+            [], [], [], ["image"],
+        )
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        finished = asyncio.Event()
+        release = threading.Event()
+        live_work_dirs = []
+        worker_paths = []
+
+        def materialize(_payload, _media_type, work_dir, _index, _settings):
+            worker_paths.append(work_dir)
+            loop.call_soon_threadsafe(started.set)
+            try:
+                while not release.wait(0.01):
+                    checkpoint()
+            finally:
+                live_work_dirs.append(work_dir.is_dir())
+                loop.call_soon_threadsafe(finished.set)
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("gateway.vllm_media._materialize_payload", side_effect=materialize),
+        ):
+            task = asyncio.create_task(materialize_native_remote_media(Path(directory), media))
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 2)
+                self.assertTrue(finished.is_set(), "request released worker before cleanup")
+                self.assertEqual(live_work_dirs, [True])
+                self.assertFalse(worker_paths[0].exists())
+            finally:
+                release.set()
+                await asyncio.wait_for(finished.wait(), 2)
 
     async def test_pdf_chunks_are_synthesized_before_final_text_evidence(self):
         with tempfile.TemporaryDirectory() as directory:

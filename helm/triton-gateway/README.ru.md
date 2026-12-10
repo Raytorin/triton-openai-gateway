@@ -78,15 +78,24 @@ agent Triton. Не храните credentials в `values.yaml`.
 pod. Используйте `updateStrategy.type: RollingUpdate` только при наличии
 свободных GPU для одновременной работы двух pod.
 
-Startup, liveness и readiness по умолчанию проверяют endpoint gateway
-`/health`. Поэтому UI и repository API остаются доступны во время load/unload
-отдельной модели. Чтобы удалять pod из Service endpoints, когда Triton не готов:
+Startup проверяет Triton напрямую и даёт около 30 минут на запуск и
+загрузку моделей. Liveness проверяет Gateway и Triton через `/live` и
+перезапускает pod примерно через две минуты последовательных сбоев.
+Readiness проверяет через `/ready` готовность Triton и наличие обязательных
+моделей в локальном реестре Gateway. Укажите модели, которые должны быть
+доступны до включения pod в Service. Обновляйте chart вместе с образом
+Gateway, который поддерживает `/live`. Для старого образа временно задайте
+`livenessProbe.path: /health`.
 
 ```yaml
 readinessProbe:
-  path: /ready
-  port: gateway
+  requiredModels: ["example-model"]
 ```
+
+Загрузите обязательные модели при старте через `triton.loadModels` или
+используйте путь управления, доступный до готовности pod. Задайте
+`readinessProbe.path: /health`, если Service должен оставаться доступен во
+время недоступности Triton.
 
 Элементы `triton.loadModels` преобразуются в повторяющиеся аргументы
 `--load-model=<name>`. Оставьте список пустым, если lifecycle моделей
@@ -135,8 +144,21 @@ modelStorage:
     retain: true
 ```
 
-Перед увеличением `replicaCount` используйте ReadWriteMany или отдельный PVC для
-каждого pod.
+При использовании постоянного хранилища моделей или временных медиа
+несколько реплик и `RollingUpdate` получают отдельную рабочую директорию на
+каждый pod. Обычно это `/tmp`. Если там смонтирован PVC для медиа, watcher
+использует `/var/run/triton-watcher`. Постоянное хранилище моделей по умолчанию
+остаётся в `/models`. Задайте
+`modelStorage.emptyDir.sizeLimit` по максимальному объёму одновременно
+загружаемых моделей. После замены pod может загрузить модели из S3 заново.
+Пользовательские каталоги watcher и активных моделей размещайте на хранилище
+конкретного pod. Supervisor Gateway использует отдельный служебный том в
+`/var/run/triton-gateway`.
+
+Если реплики работают на разных узлах, используйте совместимый общий PVC,
+например `ReadWriteMany`. Чтобы при обновлении одной реплики сохранить
+доступность, задайте `maxSurge: 1` и `maxUnavailable: 0` и выделите GPU
+для обоих pod.
 
 По умолчанию watcher использует временную директорию Triton и создаёт внутри
 неё `models-active`. Задавайте `gateway.watcherModelDir`, только если
@@ -266,19 +288,21 @@ gateway:
     generationTelemetry: true
     otel:
       enabled: true
-      endpoint: http://otel-collector.observability.svc:4318/v1/traces
+      endpoint: http://collector.example.com:4318/v1/traces
       sampleRatio: "0.05"
       serviceName: triton-openai-gateway
 
 triton:
   tracing:
     enabled: true
-    endpoint: http://otel-collector.observability.svc:4318/v1/traces
+    endpoint: http://collector.example.com:4318/v1/traces
     level: TIMESTAMPS
     rate: 0
     count: -1
     serviceName: triton-inference-server
 ```
+
+Укажите адрес своего OpenTelemetry Collector в обеих настройках.
 
 Gateway создаёт root span и передаёт W3C `traceparent` в Triton. При `rate: 0`
 Triton трассирует только requests, выбранные sampler gateway. Prompts, media,

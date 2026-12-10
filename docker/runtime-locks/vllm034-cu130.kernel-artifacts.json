@@ -1,0 +1,70 @@
+{
+  "schema": 1,
+  "status": "Official release hashes recorded; each artifact is validated before installation from the local wheelhouse.",
+  "artifacts": [
+    {
+      "name": "flashinfer-cubin",
+      "version": "0.7.3",
+      "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.3/flashinfer_cubin-0.7.3-py3-none-any.whl",
+      "sha256": "115b96065fa2dcc1674c74fcb0544ec2890a6fa4a8519b2251d1f6ab3d780093",
+      "source_index": "https://flashinfer.ai/whl/flashinfer-cubin/",
+      "verification": "official-index-hash"
+    },
+    {
+      "name": "flashinfer-jit-cache",
+      "version": "0.7.3+cu130",
+      "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.3/flashinfer_jit_cache-0.7.3+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+      "sha256": "567dc9a3fa1bc0f9856fbd7e2550ce3e4b169a69ca2accb6c6e0a45648c61c6c",
+      "source_index": "https://flashinfer.ai/whl/cu130/flashinfer-jit-cache/",
+      "verification": "wheel-metadata-and-hash"
+    },
+    {
+      "name": "flashinfer-jit-cache-sm80",
+      "version": "0.7.3+cu130",
+      "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.3/flashinfer_jit_cache_sm80-0.7.3+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+      "sha256": "c04c3fd68343045ba9bcab52e6839c104577c7539cff6712df146b1ef639438b",
+      "source_index": "https://flashinfer.ai/whl/cu130/flashinfer-jit-cache-sm80/",
+      "verification": "official-index-hash"
+    },
+    {
+      "name": "flashinfer-jit-cache-sm89",
+      "version": "0.7.3+cu130",
+      "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.3/flashinfer_jit_cache_sm89-0.7.3+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+      "sha256": "943d9942f0ceb02f8ca179012ad3af7b994338fde8b68a5cdcc2ff98693a6542",
+      "source_index": "https://flashinfer.ai/whl/cu130/flashinfer-jit-cache-sm89/",
+      "verification": "official-index-hash"
+    },
+    {
+      "name": "flashinfer-jit-cache-sm90a",
+      "version": "0.7.3+cu130",
+      "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.3/flashinfer_jit_cache_sm90a-0.7.3+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+      "sha256": "20cb636c72e099e2e0aebfc814e4de32b64d1692997b9342340711a29248cf88",
+      "source_index": "https://flashinfer.ai/whl/cu130/flashinfer-jit-cache-sm90a/",
+      "verification": "official-index-hash"
+    },
+    {
+      "name": "flashinfer-jit-cache-sm100a",
+      "version": "0.7.3+cu130",
+      "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.3/flashinfer_jit_cache_sm100a-0.7.3+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+      "sha256": "1d73108ed8b84856ffb9f6e1b0740178d54d606900a196f291cae2bf670d60cd",
+      "source_index": "https://flashinfer.ai/whl/cu130/flashinfer-jit-cache-sm100a/",
+      "verification": "official-index-hash"
+    },
+    {
+      "name": "flashinfer-jit-cache-sm103a",
+      "version": "0.7.3+cu130",
+      "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.3/flashinfer_jit_cache_sm103a-0.7.3+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+      "sha256": "78eb17c7c7bd379f69e8e811ccf9464c96b11b9f2956fa17d91ca7cda593bb9c",
+      "source_index": "https://flashinfer.ai/whl/cu130/flashinfer-jit-cache-sm103a/",
+      "verification": "official-index-hash"
+    },
+    {
+      "name": "flashinfer-jit-cache-sm120f",
+      "version": "0.7.3+cu130",
+      "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.3/flashinfer_jit_cache_sm120f-0.7.3+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+      "sha256": "2fbb367b27ce0964211d648592750f37758310be9ace3d0f4c0d189c1aeaec4b",
+      "source_index": "https://flashinfer.ai/whl/cu130/flashinfer-jit-cache-sm120f/",
+      "verification": "official-index-hash"
+    }
+  ]
+}

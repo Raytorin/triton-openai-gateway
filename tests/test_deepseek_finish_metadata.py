@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from test_deepseek_protocol import DSML, TOOLS, body, chunks, endpoint, post
+from test_deepseek_protocol import DSML, TOOLS, accumulate, body, chunks, endpoint, post
 
 
 @pytest.fixture
@@ -162,6 +162,57 @@ async def test_parser_eos_drains_metadata_only_final_before_reporting_usage(endp
     assert content == 'Answer'
     assert usage['prompt_tokens'] == 29
     assert usage['completion_tokens'] == 7
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('stream', [False, True])
+async def test_length_keeps_partial_eos_prefix_as_plain_text(endpoint, metadata_engine, monkeypatch, stream):
+    import gateway.triton_client as tc
+
+    async def wire(*args, **kwargs):
+        yield engine_response('Answer<｜end', completion_tokens=4)
+        yield engine_response('▁of', completion_tokens=5)
+        yield engine_response('', finished=True, reason='length', completion_tokens=7)
+
+    monkeypatch.setattr(tc, '_stream_grpc_results', wire)
+    response = await post(body(stream=stream, chat_template_kwargs={'enable_thinking': False},
+                               stream_options={'include_usage': True} if stream else None))
+    assert response.status_code == 200, response.text
+    if stream:
+        events = chunks(response)
+        content, _, calls, finishes = accumulate(events)
+        assert finishes == ['length']
+        assert not calls
+        usage = next(event['usage'] for event in events if event.get('usage'))
+    else:
+        result = response.json()
+        choice = result['choices'][0]
+        content = choice['message']['content']
+        assert choice['finish_reason'] == 'length'
+        assert not choice['message'].get('tool_calls')
+        usage = result['usage']
+    assert content == 'Answer<｜end▁of'
+    assert usage['completion_tokens'] == 7
+
+
+@pytest.mark.anyio
+async def test_deepseek_removes_declared_prompt_echo_across_chunks(endpoint, metadata_engine, monkeypatch):
+    import gateway.triton_client as tc
+
+    (endpoint.path / 'gateway.json').write_text(
+        '{"reasoning":{"mode":"disabled"},"generation":{"includes_prompt":true}}')
+
+    async def wire(operation, model, inputs, *args, **kwargs):
+        prompt = inputs[0].prompt
+        yield engine_response(prompt[:4])
+        yield engine_response(prompt[4:] + 'Visible answer.', finished=True, reason='stop')
+
+    monkeypatch.setattr(tc, '_stream_grpc_results', wire)
+    response = await post(body())
+    assert response.status_code == 200, response.text
+    choice = response.json()['choices'][0]
+    assert choice['message']['content'] == 'Visible answer.'
+    assert choice['finish_reason'] == 'stop'
 
 
 @pytest.mark.anyio

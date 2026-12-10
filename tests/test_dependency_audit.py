@@ -11,6 +11,8 @@ import pytest
 
 
 POLICY = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/audit_dependencies.py"))
+LEGACY_OVERLAY = "docker/runtime-locks/unified-vllm032.requirements.txt"
+UNIFIED_OVERLAY = "docker/runtime-locks/unified-vllm034.requirements.txt"
 
 
 def test_exception_expires_at_utc_date_boundary():
@@ -62,7 +64,8 @@ def test_unified_overlay_is_audited_and_other_failures_remain_blocking(
     paths = (
         "requirements-test.txt",
         "docker/triton-chat-gateway-requirements.txt",
-        "docker/runtime-locks/unified-vllm032.requirements.txt",
+        LEGACY_OVERLAY,
+        UNIFIED_OVERLAY,
     )
     for relative_path in paths:
         path = tmp_path / relative_path
@@ -72,7 +75,8 @@ def test_unified_overlay_is_audited_and_other_failures_remain_blocking(
 
     def audit(command, *, check):
         commands.append(command)
-        return SimpleNamespace(returncode=overlay_returncode if len(commands) == 3 else 0)
+        failing_overlay = Path(command[4]).relative_to(tmp_path).as_posix() == UNIFIED_OVERLAY
+        return SimpleNamespace(returncode=overlay_returncode if failing_overlay else 0)
 
     clock = SimpleNamespace(now=lambda zone: SimpleNamespace(date=lambda: today))
     with patch.dict(POLICY["main"].__globals__, {"ROOT": tmp_path, "datetime": clock}):
@@ -82,22 +86,29 @@ def test_unified_overlay_is_audited_and_other_failures_remain_blocking(
     assert [Path(command[4]).relative_to(tmp_path).as_posix() for command in commands] == list(paths)
     assert commands[0][7:] == [], "Test dependencies must not inherit a runtime exception"
     assert commands[1][7:] == expected_overlay_exception
-    assert commands[2][7:] == ["--disable-pip", "--no-deps", *expected_overlay_exception]
+    for overlay_command in commands[2:]:
+        assert overlay_command[7:] == [
+            "--disable-pip", "--require-hashes", *expected_overlay_exception,
+        ]
 
 
-def test_actual_overlay_collects_pinned_audit_inputs_without_pip_resolution():
+@pytest.mark.parametrize("relative_path,soxr,tritonclient", [
+    (LEGACY_OVERLAY, "1.1.0", "2.74.0"),
+    (UNIFIED_OVERLAY, "1.2.0", "2.75.0"),
+])
+def test_actual_overlay_collects_pinned_audit_inputs_without_pip_resolution(
+    relative_path, soxr, tritonclient,
+):
     from pip_audit._cli import _parser
     from pip_audit._dependency_source.requirement import RequirementSource
 
     with patch("subprocess.run", return_value=SimpleNamespace(returncode=0)) as run:
         assert POLICY["main"]() == 0
-    commands = [call.args[0] for call in run.call_args_list]
-    parsed = [_parser().parse_args(command[3:]) for command in commands]
-    for legacy in parsed[:2]:
-        assert not legacy.disable_pip
-        assert not legacy.no_deps
-
-    overlay = parsed[2]
+    command = next(
+        call.args[0] for call in run.call_args_list if call.args[0][4].endswith(relative_path)
+    )
+    overlay = _parser().parse_args(command[3:])
+    assert overlay.disable_pip and overlay.require_hashes
     source = RequirementSource(
         overlay.requirements,
         require_hashes=overlay.require_hashes,
@@ -118,8 +129,8 @@ def test_actual_overlay_collects_pinned_audit_inputs_without_pip_resolution():
         "python-rapidjson": "1.26",
         "qwen-vl-utils": "0.0.14",
         "soundfile": "0.14.0",
-        "soxr": "1.1.0",
-        "tritonclient": "2.74.0",
+        "soxr": soxr,
+        "tritonclient": tritonclient,
     }
 
 
@@ -145,10 +156,13 @@ def test_client_requirements_are_audited_separately():
     assert [Path(command[4]).name for command in commands] == [
         "requirements-test.txt",
         "triton-chat-gateway-requirements.txt",
-        "unified-vllm032.requirements.txt",
+        Path(LEGACY_OVERLAY).name,
+        Path(UNIFIED_OVERLAY).name,
         "requirements-client.txt",
     ]
     assert all(command.count("--requirement") == 1 for command in commands)
+    for command in (commands[0], commands[1], commands[-1]):
+        assert "--disable-pip" not in command and "--no-deps" not in command
 
 
 @pytest.mark.parametrize("returncode", [1, 2])
@@ -172,7 +186,8 @@ def test_runtime_advisory_exception_is_never_inherited_by_client(tmp_path):
     paths = (
         "requirements-test.txt",
         "docker/triton-chat-gateway-requirements.txt",
-        "docker/runtime-locks/unified-vllm032.requirements.txt",
+        LEGACY_OVERLAY,
+        UNIFIED_OVERLAY,
         "requirements-client.txt",
     )
     for name in paths:
@@ -186,4 +201,4 @@ def test_runtime_advisory_exception_is_never_inherited_by_client(tmp_path):
 
     commands = [call.args[0] for call in run.call_args_list]
     assert [Path(command[4]).relative_to(tmp_path).as_posix() for command in commands] == list(paths)
-    assert ["--ignore-vuln" in command for command in commands] == [False, True, True, False]
+    assert ["--ignore-vuln" in command for command in commands] == [False, True, True, True, False]

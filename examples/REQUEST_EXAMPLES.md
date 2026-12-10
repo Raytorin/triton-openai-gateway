@@ -550,6 +550,47 @@ curl -s "$GATEWAY_URL/v1/embeddings" \
   }' | jq
 ```
 
+### Dense-эмбеддинги изображений и видео
+
+Используйте проверенную модель с бэкендом `vllm_multimodal`, например
+Qwen3-VL-Embedding. Задайте `runner: "pooling"` и `convert: "embed"` в
+`model.json` и разрешите нужные модальности через `limit_mm_per_prompt`.
+Для Qwen3-VL-Embedding добавьте в `gateway.json`:
+
+```json
+{
+  "embeddings": {
+    "multimodal": {
+      "enabled": true,
+      "modalities": ["text", "image", "video"],
+      "default_instruction": "Represent the user's input.",
+      "add_generation_prompt": true
+    }
+  }
+}
+```
+
+Передайте `messages` вместо `input`. Запрос кодирует одно сообщение
+пользователя. Перед ним можно указать системную инструкцию. Gateway формирует
+вход по шаблону модели.
+
+```json
+{
+  "model": "Qwen3-VL-Embedding-2B",
+  "messages": [{
+    "role": "user",
+    "content": [{
+      "type": "image_url",
+      "image_url": {"url": "https://example.com/page.png"}
+    }]
+  }]
+}
+```
+
+Для видео используйте тип и поле `video_url`. Если вместе с вложением нужен
+текст, добавьте часть `text`. Ответ возвращает dense-эмбеддинг в том же формате,
+что и текстовый запрос. Отправляйте запрос через HTTP POST на `/v1/embeddings`.
+
 ## Гибридные и sparse embeddings
 
 `BAAI/bge-m3` может вернуть dense-вектор, лексические sparse-веса либо оба
@@ -642,7 +683,7 @@ curl -s "$GATEWAY_URL/v1/rerank" \
 Если используется LiteLLM с авторизацией:
 
 ```bash
-export LITELLM_URL="https://example.local"
+export LITELLM_URL="https://litellm.example.com"
 export LITELLM_TOKEN="sk-..."
 
 curl -s "$LITELLM_URL/v1/rerank" \

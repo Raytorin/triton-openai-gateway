@@ -118,7 +118,84 @@ if [[ ! -x "${WATCH_TRITON_BIN}" ]]; then
     return 1 2>/dev/null || exit 1
 fi
 
-"${WATCH_TRITON_BIN}" "$@" &
-echo "$(date '+%F %T') started ${WATCH_TRITON_BIN} in background (pid=$!)"
+watcher_restart_delay="${WATCHER_RESTART_DELAY_SECONDS-2}"
+if [[ ! "${watcher_restart_delay}" =~ ^[1-9][0-9]?$ ]] || (( watcher_restart_delay > 60 )); then
+    fail_startup "WATCHER_RESTART_DELAY_SECONDS must be an integer from 1 to 60"
+    return 1 2>/dev/null || exit 1
+fi
+
+# The sourced NVIDIA entrypoint replaces itself with Triton. The launcher PID
+# stays the same across exec, so supervision ends when that process exits.
+watcher_owner_pid="${BASHPID}"
+python3 -I - "${watcher_owner_pid}" "${watcher_restart_delay}" "${WATCH_TRITON_BIN}" "$@" <<'PY' &
+import os
+import signal
+import subprocess
+import sys
+import time
+
+owner_pid, restart_delay = map(int, sys.argv[1:3])
+command = sys.argv[3:]
+stopping = False
+
+
+def stop_supervisor(*_):
+    global stopping
+    stopping = True
+
+
+def owner_alive():
+    return not stopping and os.getppid() == owner_pid
+
+
+def signal_group(process, sig):
+    try:
+        os.killpg(process.pid, sig)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def stop_watcher(process):
+    if signal_group(process, signal.SIGTERM):
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            process.poll()
+            if not signal_group(process, 0):
+                break
+            time.sleep(0.05)
+        else:
+            signal_group(process, signal.SIGKILL)
+    process.wait()
+
+
+def supervise():
+    while owner_alive():
+        try:
+            process = subprocess.Popen(command, start_new_session=True)
+        except OSError as error:
+            failure = str(error)
+        else:
+            try:
+                while owner_alive() and process.poll() is None:
+                    time.sleep(0.1)
+            finally:
+                stop_watcher(process)
+            if process.returncode == 0:
+                return
+            failure = f"exit status {process.returncode}"
+        if not owner_alive():
+            return
+        print(f"watcher failed ({failure}); restarting in {restart_delay}s", file=sys.stderr, flush=True)
+        retry_at = time.monotonic() + restart_delay
+        while owner_alive() and (remaining := retry_at - time.monotonic()) > 0:
+            time.sleep(min(remaining, 0.1))
+
+
+signal.signal(signal.SIGTERM, stop_supervisor)
+signal.signal(signal.SIGINT, stop_supervisor)
+supervise()
+PY
+echo "$(date '+%F %T') started ${WATCH_TRITON_BIN} supervisor in background (pid=$!)"
 
 return 0 2>/dev/null || exit 0

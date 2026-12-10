@@ -58,8 +58,9 @@ FLASHINFER_PROVIDERS = {
 }
 
 
-def check_flashinfer_artifacts(root, env):
+def check_flashinfer_artifacts(root, env, expected_providers=None):
     """Check 0.7's required providers separately from its optional builtin AOT."""
+    expected_providers = FLASHINFER_PROVIDERS if expected_providers is None else expected_providers
     root = Path(root).resolve()
     site = root / 'lib/python3.12/site-packages'
 
@@ -93,12 +94,12 @@ def check_flashinfer_artifacts(root, env):
         name = normalize(distribution.metadata['Name'])
         entries = [entry for entry in distribution.entry_points
                    if entry.group == 'flashinfer.jit_cache.providers']
-        if entries and name not in FLASHINFER_PROVIDERS:
+        if entries and name not in expected_providers:
             raise RuntimeError(f'FlashInfer has an unknown provider distribution: {name}')
-        if name in FLASHINFER_PROVIDERS:
+        if name in expected_providers:
             if name in installed or len(entries) != 1:
                 raise RuntimeError(f'FlashInfer provider metadata is duplicate or invalid: {name}')
-            if distribution.version != FLASHINFER_PROVIDERS[name]:
+            if distribution.version != expected_providers[name]:
                 raise RuntimeError(f'FlashInfer provider version mismatch: {name} {distribution.version}')
             metadata = [path for path in distribution.files or ()
                         if path.name == 'METADATA' and path.parent.name.endswith('.dist-info')]
@@ -106,8 +107,8 @@ def check_flashinfer_artifacts(root, env):
                 raise RuntimeError(f'FlashInfer provider has no unique installed metadata record: {name}')
             inside(distribution.locate_file(metadata[0]))
             installed[name] = (distribution,entries[0])
-    if set(installed) != set(FLASHINFER_PROVIDERS):
-        raise RuntimeError(f'FlashInfer missing pinned provider distributions: {sorted(set(FLASHINFER_PROVIDERS)-set(installed))}')
+    if set(installed) != set(expected_providers):
+        raise RuntimeError(f'FlashInfer missing pinned provider distributions: {sorted(set(expected_providers)-set(installed))}')
 
     providers = []
     seen = set()
@@ -116,7 +117,7 @@ def check_flashinfer_artifacts(root, env):
         if name not in installed or name in seen:
             raise RuntimeError(f'FlashInfer has an unknown or duplicate active provider: {name}')
         distribution, entry = installed[name]
-        if provider.version != FLASHINFER_PROVIDERS[name] or provider.provider_id != entry.name:
+        if provider.version != expected_providers[name] or provider.provider_id != entry.name:
             raise RuntimeError(f'FlashInfer active provider differs from its pinned metadata: {name}')
         loaded = sys.modules.get(entry.module)
         origin = inside(getattr(loaded,'__file__',''))
@@ -137,8 +138,8 @@ def check_flashinfer_artifacts(root, env):
             'origin':str(origin),'path':str(cache),'cuda_architectures':sorted(provider.cuda_architectures),
             'modules':modules})
         seen.add(name)
-    if seen != set(FLASHINFER_PROVIDERS):
-        raise RuntimeError(f'FlashInfer missing active providers: {sorted(set(FLASHINFER_PROVIDERS)-seen)}')
+    if seen != set(expected_providers):
+        raise RuntimeError(f'FlashInfer missing active providers: {sorted(set(expected_providers)-seen)}')
     expected_dirs = [builtin.resolve(),*(Path(provider['path']) for provider in providers)]
     if [Path(path).resolve() for path in env.FLASHINFER_AOT_DIRS] != expected_dirs:
         raise RuntimeError('FlashInfer AOT search paths differ from the builtin and pinned providers')

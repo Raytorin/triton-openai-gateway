@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+# CPython 3.12 / Linux amd64 gateway overlay for vllm034-cu130.
+# Verify the merged pins and dependency graph after installing into the base.
+
+accelerate==1.14.0 \
+    --hash=sha256:e94390c2863b873be18f623f9df48a0d8fe5eff13ea7f1a00092b0a7904888c6
+deepseek-recipe==0.2.0 \
+    --hash=sha256:259812bf382bc82668b672707c5922095cc4f5f60a6c514ff89640bb62a746f7
+ml-dtypes==0.5.4 \
+    --hash=sha256:9ad459e99793fa6e13bd5b7e6792c8f9190b4e5a1b45c63aba14a4d0a7f1d5ff
+protobuf==6.33.6 \
+    --hash=sha256:e9db7e292e0ab79dd108d7f1a94fe31601ce1ee3f7b79e0692043423020b0593
+python-rapidjson==1.26 \
+    --hash=sha256:5cd0096f6f5be204d53c140fc831e166f8005e4015d9208258041c3931ece4e3
+qwen-vl-utils[decord]==0.0.14 \
+    --hash=sha256:5e28657bfd031e56bd447c5901b58ddfc3835285ed100f4c56580e0ade054e96
+soundfile==0.14.0 \
+    --hash=sha256:1e38bac1853412871318e82a1ba69a8be677619b56025bbfcccdb41b6cafe82d
+soxr==1.2.0 \
+    --hash=sha256:51ac141ec3da8a540d6c2117d35e64f17d42f16f97961b7e82334504dbfaf2fb
+tritonclient[grpc]==2.75.0 \
+    --hash=sha256:ccd947c1b9972b845db3e482d5f884fb60b2b2cef66e1c1933962a1f985ca008

@@ -18,7 +18,8 @@ from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .asr import (
-    AUDIO_SAMPLE_RATE, AudioDurationError, AudioInputError, asr_model_lock, decode_audio, get_asr_pipeline,
+    AUDIO_SAMPLE_RATE, AudioDurationError, AudioInputError, asr_model_lock, checkpoint_asr_generation,
+    decode_audio, get_asr_pipeline,
 )
 from .cpu_work import checkpoint
 from .settings import logger
@@ -97,6 +98,8 @@ class VllmMediaSettings:
     audio_chunk_length_seconds: float
     audio_stride_length_seconds: float
     temp_dir: Path | None
+    audio_asr_profile: str = ""
+    video_audio_transcription: bool = False
 
 
 @dataclass(frozen=True)
@@ -144,6 +147,10 @@ def load_vllm_media_settings(model_path: Path) -> VllmMediaSettings:
     native_audio_limit = _positive_int(
         os.environ.get("VLLM_MULTIMODAL_MAX_AUDIO_SECONDS"), DEFAULT_AUDIO_MAX_SECONDS,
     )
+    audio_asr_profile = configured.get("audio_asr_profile")
+    video_audio_transcription = configured.get("video_audio_transcription", False)
+    if not isinstance(video_audio_transcription, bool):
+        raise VllmMediaProcessingError("vllm_multimodal.video_audio_transcription must be a boolean", 500)
 
     return VllmMediaSettings(
         max_model_len=_positive_int(model_json.get("max_model_len"), 8192),
@@ -347,6 +354,8 @@ def load_vllm_media_settings(model_path: Path) -> VllmMediaSettings:
             5.0,
         ),
         temp_dir=Path(temp_dir_value) if temp_dir_value else None,
+        audio_asr_profile=str(audio_asr_profile).strip() if audio_asr_profile is not None else "",
+        video_audio_transcription=video_audio_transcription,
     )
 
 
@@ -516,25 +525,33 @@ def _image_payload_to_item(
 
 def _decode_audio_attachments(
     payloads: Iterable[Any], work_dir: Path, settings: VllmMediaSettings,
+    *, max_clip_seconds: int | None = None,
 ) -> list[np.ndarray]:
-    if not settings.audio_asr_model:
+    if max_clip_seconds is None and not settings.audio_asr_model:
         raise VllmMediaProcessingError(
             "Audio input for a vLLM backend requires VLLM_MEDIA_AUDIO_ASR_MODEL "
             "to point to a local ASR model"
         )
     remaining = settings.audio_max_seconds * AUDIO_SAMPLE_RATE
+    clip_limit = max_clip_seconds * AUDIO_SAMPLE_RATE if max_clip_seconds is not None else None
     decoded = []
     try:
         for index, payload in enumerate(payloads, start=1):
             checkpoint()
             if remaining == 0:
                 raise AudioDurationError
+            max_samples = min(remaining, clip_limit) if clip_limit is not None else remaining
             path = _materialize_payload(payload, "audio", work_dir, index, settings)
             with path.open("rb") as audio_file:
-                samples = decode_audio(audio_file, max_samples=remaining)
+                samples = decode_audio(audio_file, max_samples=max_samples)
             remaining -= samples.size
             decoded.append(samples)
     except AudioDurationError as exc:
+        if clip_limit is not None and clip_limit < remaining:
+            raise VllmMediaProcessingError(
+                f"An audio attachment exceeds the ASR profile limit of {max_clip_seconds} seconds",
+                status_code=413,
+            ) from exc
         raise VllmMediaProcessingError(
             f"Total audio duration exceeds the configured maximum of {settings.audio_max_seconds} seconds",
             status_code=413,
@@ -542,11 +559,6 @@ def _decode_audio_attachments(
     except AudioInputError as exc:
         raise VllmMediaProcessingError(str(exc)) from exc
     return decoded
-
-
-def _checkpoint_asr_generation(_input_ids, _scores, **_kwargs) -> bool:
-    checkpoint()
-    return False
 
 
 def _transcribe_audio(audio: np.ndarray, settings: VllmMediaSettings) -> str:
@@ -559,7 +571,7 @@ def _transcribe_audio(audio: np.ndarray, settings: VllmMediaSettings) -> str:
         try:
             pipeline = _get_asr_pipeline(settings)
             if getattr(pipeline, "type", None) == "seq2seq_whisper":
-                kwargs["generate_kwargs"] = {"stopping_criteria": [_checkpoint_asr_generation]}
+                kwargs["generate_kwargs"] = {"stopping_criteria": [checkpoint_asr_generation]}
                 result = pipeline(audio_input, **kwargs)
             else:
                 try:
@@ -634,11 +646,13 @@ def _download_remote_media(
                     f"Remote media exceeds {settings.max_remote_media_bytes} bytes",
                     status_code=413,
                 )
+            read_chunk = getattr(response, "read1", response.read)
             while True:
                 checkpoint()
-                chunk = response.read(1024 * 1024)
+                chunk = read_chunk(min(1024 * 1024, settings.max_remote_media_bytes - downloaded + 1))
                 if not chunk:
                     break
+                checkpoint()
                 downloaded += len(chunk)
                 if downloaded > settings.max_remote_media_bytes:
                     raise VllmMediaProcessingError(

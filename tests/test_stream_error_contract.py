@@ -43,6 +43,30 @@ def events(response):
 
 
 @pytest.mark.parametrize("route", [CHAT, RESPONSES])
+def test_engine_overload_preserves_rate_limit_error_contract(monkeypatch, route):
+    monkeypatch.setenv("GATEWAY_ENGINE_MAX_INFLIGHT_REQUESTS", "1")
+    monkeypatch.setenv("GATEWAY_ENGINE_MAX_QUEUE_SIZE", "0")
+
+    async def backend():
+        yield GenerationEvent("fixture-id", 1, "fixture", {"role": "assistant"})
+        async with triton_client.triton_engine_call("embeddings", "fixture", "grpc"):
+            async with triton_client.triton_engine_call("generate", "fixture", "http"):
+                raise AssertionError("An occupied engine must reject the second inference")
+
+    response = post_stream(monkeypatch, route, GenerationStream(backend(), {}))
+    if route == CHAT:
+        assert response.status_code == 200
+        error = events(response)[-1]["error"]
+        assert response.text.count("data: [DONE]") == 1
+    else:
+        assert response.status_code == 429
+        assert response.headers["Retry-After"] == "1"
+        error = response.json()["error"]
+    assert error["type"] == "rate_limit_error"
+    assert error["code"] == "rate_limit_exceeded"
+
+
+@pytest.mark.parametrize("route", [CHAT, RESPONSES])
 @pytest.mark.parametrize("after_delta", [False, True])
 def test_generation_timeout_preserves_stream_error_contract(monkeypatch, route, after_delta):
     async def backend():

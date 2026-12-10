@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "platform": "linux/amd64",
+  "python": {
+    "version": "3.12.15",
+    "build": "20261021",
+    "url": "https://releases.astral.sh/github/python-build-standalone/releases/download/20261021/cpython-3.12.15%2B20261021-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+    "sha256": "6d7521138fd33afddc1ccd08abb007d9a2829e38117c2576f9efdc0ec73ce772"
+  },
+  "reference_image": "vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1",
+  "reference_is_derived_environment": false,
+  "vllm_source_commit": "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca",
+  "vllm_source_cuda_toolkit": "13.0.2",
+  "vllm_wheel_sha256": "79ca4b3cd74aec08c4bf476bdf0cb15735b605ae5368526a2faae1e30f044ca2",
+  "vllm_metadata_sha256": "e49898cce18b89b041bb28b90154c9737d9ae0856a0edca8ef96c27c2963d581",
+  "torch_wheel_sha256": "9c5693d3ca91743202034094ad3b3df20b5eb1373d5e0bc8a5d976be12c35302",
+  "torch_metadata_sha256": "4c3a9ca0bbabfa134a65c45c4c09a890a99da6e0e98c8fcab8026fa236b968ba",
+  "package_indices": [
+    "https://pypi.org/simple",
+    "https://download.pytorch.org/whl/cu130",
+    "https://flashinfer.ai/whl",
+    "https://flashinfer.ai/whl/cu130"
+  ],
+  "nccl_policy": "Use Torch wheel dependency nvidia-nccl-cu13==2.30.7 without optional reference-image overrides.",
+  "excluded_features": [
+    "optional KV connectors"
+  ],
+  "resolver": "uv 0.13.5; Python 3.12.15 target; x86_64-manylinux_2_39; wheel METADATA resolution; one compatible wheel hash selected per pin",
+  "compiled_kernel_sources": {
+    "FlashMLA": "847ef308bb7a6828c8117301f5a5a84a095a90e8",
+    "DeepGEMM": "82ca617e5879d0efb0aba5b91b1c81852588af6f"
+  },
+  "lock_status": "207 core packages resolved; 8 FlashInfer wheels pinned from its official index and the CUDA 13.0 shim METADATA; full artifact validation in the build.",
+  "requirements_sha256": "660627dcf9309cf10b354f6a40055e3ac5164089f15657b1ba5dea529d96f284",
+  "requirements_input_sha256": "df00dab5d308e38cd9823a8825aba3b4afc1bb666e996890d889134b5d9b8ce9",
+  "kernel_artifacts_sha256": "32ad06e57f6340dc5e1e9e7b2c14f7a03070ef588a760ceb20c0923adf90c1da",
+  "flashinfer_jit_shim_metadata_verified": true,
+  "core_native_abi_policy_sha256": "934e8a8480b1f43dbe8204d7cee980877195dc535fb0aa8c11fa6c209b7d3cba",
+  "cuda_toolkit_reference_image": "nvidia/cuda:13.0.3-devel-ubuntu24.04@sha256:b7ae301dea2c162444795462ce17a05f6a516e5a75944b57af5b88540a1a2266",
+  "cuda_toolkit_artifacts_sha256": "bfce1d1a49d6015fc314ec9fbfcfdf79f7d4534978bc7180906b71c02f9441dc",
+  "wheel_sources_sha256": "b974d9aaa764ae13fbaa7dc55c13f16ebfca9e2202df4e8198820ad7892e374a"
+}

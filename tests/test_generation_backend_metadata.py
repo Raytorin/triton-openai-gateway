@@ -373,6 +373,8 @@ def backend_with_engine(backend, *, errored=False, health_check=False):
     model.logger = Logger()
     model._enable_health_check = health_check
     model._engine_health_lock = threading.Lock()
+    model._reload_on_engine_failure = False
+    model._engine_reload_requested = False
     model._is_healthy = True
     model._llm_engine = SimpleNamespace(errored=errored)
     model._llm_engine_shutdown_event = threading.Event()
@@ -415,6 +417,103 @@ def test_execute_rejects_a_dead_engine_and_respects_legacy_unload(backend, monke
         assert response.error.code == TritonError.UNAVAILABLE
         assert flags == backend.model.pb_utils.TRITONSERVER_RESPONSE_COMPLETE_FINAL
     assert unloaded == (["fixture-model"] if health_check else [])
+
+
+def test_opted_in_model_recovers_only_after_confirmed_engine_failure(backend, monkeypatch):
+    model = backend_with_engine(backend, health_check=True)
+    model.args["model_version"] = "2"
+    model._reload_on_engine_failure = True
+    scheduled = []
+    monkeypatch.setattr(
+        backend.model, "schedule_reload", lambda name, **kwargs: scheduled.append((name, kwargs)) or True,
+    )
+    monkeypatch.setattr(backend.model, "_ENGINE_FAILURE_POLL_SECONDS", 0.001)
+    monkeypatch.setattr(
+        backend.model.pb_utils, "unload_model", lambda _: pytest.fail("legacy unload races recovery"),
+        raising=False,
+    )
+
+    # An optional health check can fail before vLLM confirms engine death.
+    model._mark_engine_unhealthy()
+    assert not model.is_ready()
+    assert scheduled == []
+
+    async def observe_failure_without_an_inference_request():
+        asyncio.get_running_loop().call_soon(setattr, model._llm_engine, "errored", True)
+        await asyncio.wait_for(model._observe_engine_failure(), timeout=1)
+
+    asyncio.run(observe_failure_without_an_inference_request())
+    model._mark_engine_unhealthy()
+    assert scheduled == [("fixture-model", {"model_version": "2"})]
+
+
+def test_engine_failure_observer_stops_on_model_shutdown(backend, monkeypatch):
+    model = backend_with_engine(backend, errored=True)
+    model._reload_on_engine_failure = True
+    model._llm_engine_shutdown_event.set()
+    monkeypatch.setattr(
+        backend.model, "schedule_reload", lambda *_args, **_kwargs: pytest.fail("model is shutting down"),
+    )
+    asyncio.run(model._observe_engine_failure())
+
+
+@pytest.mark.parametrize("loop_closed", [False, True])
+def test_model_starts_recovery_poll_only_with_active_engine_loop(backend, monkeypatch, tmp_path, loop_closed):
+    model = backend.model.TritonPythonModel()
+    steps = []
+    diagnostics = SimpleNamespace(
+        start_session=lambda name: steps.append(("begin", name)),
+        mark_session_ready=lambda: steps.append(("ready", model.is_ready())),
+    )
+    monkeypatch.setitem(sys.modules, "vllm_engine_diagnostics", diagnostics)
+    monkeypatch.setattr(backend.model, "reload_enabled", lambda name: name == "fixture-model")
+    monkeypatch.setattr(backend.model.pb_utils, "Logger", Logger(), raising=False)
+    monkeypatch.setattr(
+        backend.model.pb_utils, "get_output_config_by_name",
+        lambda *_args: {"data_type": "TYPE_STRING"}, raising=False,
+    )
+    monkeypatch.setattr(backend.model.pb_utils, "triton_string_to_numpy", lambda _: np.object_, raising=False)
+    monkeypatch.setattr(backend.model.pb_utils, "get_model_dir", lambda: str(tmp_path), raising=False)
+    monkeypatch.setattr(model, "_init_engine_args", lambda: setattr(
+        model, "_aync_engine_args", SimpleNamespace(disable_log_stats=True),
+    ))
+    monkeypatch.setattr(model, "_setup_metrics", lambda: None)
+    monkeypatch.setattr(model, "_response_loop", lambda: None)
+
+    async def init():
+        loop = asyncio.get_running_loop()
+        if loop_closed:
+            loop = asyncio.new_event_loop()
+            loop.close()
+
+        def start_engine():
+            steps.append(("engine",))
+            model._llm_engine = SimpleNamespace(errored=False)
+            model._llm_engine_shutdown_event = asyncio.Event()
+            model._event_loop = loop
+            model.supported_tasks = ("generate",)
+
+        started = asyncio.Event()
+
+        async def observe():
+            steps.append(("observe", model.is_ready()))
+            started.set()
+
+        monkeypatch.setattr(model, "_init_engine", start_engine)
+        monkeypatch.setattr(model, "_observe_engine_failure", observe)
+        model.initialize({"model_config": '{"name": "fixture-model", "parameters": {}}'})
+        if not loop_closed:
+            await asyncio.wait_for(started.wait(), timeout=1)
+        model._response_thread.join(timeout=1)
+
+    asyncio.run(init())
+    assert steps[:2] == [("begin", "fixture-model"), ("engine",)]
+    if loop_closed:
+        assert len(steps) == 2
+        assert not model.is_ready()
+        assert any(event["event"] == "backend.engine_observer_unavailable" for event in model.logger.events)
+    else:
+        assert steps[2:] == [("ready", True), ("observe", True)]
 
 
 def test_stream_progress_excludes_idle_time_between_waits():
@@ -480,6 +579,11 @@ def test_infer_warns_only_while_waiting_for_another_engine_output(backend, monke
         observe=lambda _output: None, prompt_tokens=0, generation_tokens=0,
     ))
     response_flags = []
+    captures = []
+    monkeypatch.setitem(
+        sys.modules, "vllm_engine_diagnostics",
+        SimpleNamespace(capture_stream_stall=lambda: captures.append(clock.now)),
+    )
 
     def stall_events():
         return [event for event in model.logger.events if event["event"] == "backend.stream_stalled"]
@@ -516,6 +620,7 @@ def test_infer_warns_only_while_waiting_for_another_engine_output(backend, monke
         assert event["waiting_streams"] == 1
         assert event["seconds_without_output"] == 60
         assert model.is_ready() is True
+        assert captures == [clock.now]
         if cancelled:
             raise asyncio.CancelledError
         yield engine_output(completion("AB", [10, 11], finish_reason="stop"), finished=True)

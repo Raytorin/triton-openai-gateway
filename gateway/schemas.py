@@ -3,7 +3,7 @@
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, StrictBool, StrictStr, ValidationInfo, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, Field, StrictBool, StrictStr, ValidationInfo, field_validator, model_validator
 
 
 class ChatMessage(BaseModel):
@@ -147,13 +147,16 @@ class ChatCompletionRequest(BaseModel):
 TokenId = Annotated[int, Field(strict=True, ge=0)]
 
 
-class EmbeddingsRequest(BaseModel):
+class EmbeddingRequestOptions(BaseModel):
     model: str
-    input: str | list[str] | list[TokenId] | list[list[TokenId]]
     dimensions: int | None = Field(default=None, gt=0, strict=True)
     encoding_format: Literal["float", "base64"] | None = "float"
     user: str | None = None
     lora_name: str | None = None
+
+
+class EmbeddingsRequest(EmbeddingRequestOptions):
+    input: str | list[str] | list[TokenId] | list[list[TokenId]]
 
     model_config = {"extra": "allow"}
 
@@ -165,6 +168,38 @@ class EmbeddingsRequest(BaseModel):
         )):
             raise ValueError("Embedding input must contain nonempty text or token sequences")
         return value
+
+
+class EmbeddingMessage(BaseModel):
+    role: Literal["system", "user"]
+    content: str | list[dict[str, Any]]
+
+    model_config = {"extra": "forbid"}
+
+
+class MessageEmbeddingsRequest(EmbeddingRequestOptions):
+    messages: list[EmbeddingMessage] = Field(min_length=1, max_length=2)
+
+    model_config = {"extra": "forbid"}
+
+    @field_validator("messages")
+    @classmethod
+    def validate_message_roles(cls, value):
+        if [message.role for message in value] not in (["user"], ["system", "user"]):
+            raise ValueError("messages must contain one user turn and may start with one system instruction")
+        return value
+
+
+def _select_embedding_request(payload: Any) -> EmbeddingsRequest | MessageEmbeddingsRequest:
+    # Validate the selected shape directly so error locations are API fields.
+    if isinstance(payload, dict) and "messages" in payload:
+        return MessageEmbeddingsRequest.model_validate(payload)
+    return EmbeddingsRequest.model_validate(payload)
+
+
+EmbeddingRequestBody = Annotated[
+    EmbeddingsRequest | MessageEmbeddingsRequest, BeforeValidator(_select_embedding_request)
+]
 
 
 class HybridEmbeddingsRequest(EmbeddingsRequest):

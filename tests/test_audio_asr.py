@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Raytorin
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 from asyncio import CancelledError
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
@@ -22,6 +23,43 @@ def wav(samples=8000, rate=8000):
         recording.writeframes(b"\x10\x00\x10\x00" * samples)
     audio.seek(0)
     return audio
+
+
+def mp4(*, with_audio):
+    import av
+
+    output = BytesIO()
+    with av.open(output, "w", format="mp4") as container:
+        video = container.add_stream("mpeg4", rate=10)
+        video.width = video.height = 32
+        video.pix_fmt = "yuv420p"
+        if with_audio:
+            audio = container.add_stream("aac", rate=16000)
+            audio.layout = "mono"
+        frame = av.VideoFrame.from_ndarray(np.zeros((32, 32, 3), dtype=np.uint8), format="rgb24")
+        container.mux(video.encode(frame))
+        container.mux(video.encode(None))
+        if with_audio:
+            frame = av.AudioFrame.from_ndarray(np.full((1, 1600), 0.2, dtype=np.float32), format="fltp", layout="mono")
+            frame.sample_rate = 16000
+            container.mux(audio.encode(frame))
+            container.mux(audio.encode(None))
+    return output
+
+
+def test_decode_audio_identifies_an_mp4_without_an_audio_stream():
+    with pytest.raises(asr.NoAudioStream, match="The file does not contain an audio stream") as error:
+        asr.decode_audio(mp4(with_audio=False))
+
+    assert isinstance(error.value, asr.AudioInputError)
+
+
+def test_decode_audio_extracts_mono_samples_from_an_mp4_with_audio():
+    samples = asr.decode_audio(mp4(with_audio=True), max_samples=asr.AUDIO_SAMPLE_RATE)
+
+    assert samples.dtype == np.float32 and samples.ndim == 1
+    assert 1600 <= len(samples) <= asr.AUDIO_SAMPLE_RATE
+    assert np.all(np.isfinite(samples)) and np.max(samples) > 0.1
 
 
 @pytest.fixture
@@ -92,6 +130,8 @@ def test_transcribe_forwards_language_prompt_sampling_and_chunk_settings(monkeyp
             assert chunk_length_s == 30
             assert stride_length_s == 5
             assert return_timestamps is False
+            cancel_between_tokens, = generate_kwargs.pop("stopping_criteria")
+            assert cancel_between_tokens(None, None) is False
             assert generate_kwargs == {
                 "task": "transcribe", "temperature": 0.3, "do_sample": True, "language": "en", "prompt_ids": "on ASR device",
             }
@@ -296,6 +336,45 @@ def test_cancelled_audio_decode_stops_between_frames_before_loading_the_model(mo
 
     with pytest.raises(CancelledError):
         asr.transcribe(wav(), model, language=None, prompt=None, temperature=0.0, timestamps=None)
+
+
+def test_cancelling_plain_whisper_stops_at_next_decoder_step(monkeypatch, model):
+    from gateway.cpu_work import run_cpu
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        generating = asyncio.Event()
+        resume = Event()
+        decoder_steps = []
+
+        class Whisper:
+            type = "seq2seq_whisper"
+            generation_config = SimpleNamespace(is_multilingual=False)
+
+            def __call__(self, audio, *, generate_kwargs, **_options):
+                loop.call_soon_threadsafe(generating.set)
+                assert resume.wait(2)
+                for token in range(5):
+                    for criterion in generate_kwargs.get("stopping_criteria", ()):
+                        criterion(None, None)
+                    decoder_steps.append(token)
+                return {"text": "A transcript"}
+
+        monkeypatch.setattr(asr, "get_asr_pipeline", lambda *_: Whisper())
+        task = asyncio.create_task(run_cpu(
+            asr.transcribe, wav(), model, language=None, prompt=None, temperature=0.0, timestamps=None,
+        ))
+        try:
+            await asyncio.wait_for(generating.wait(), 1)
+            task.cancel()
+            await asyncio.sleep(0)
+        finally:
+            resume.set()
+        with pytest.raises(CancelledError):
+            await asyncio.wait_for(task, 1)
+        assert not decoder_steps
+
+    asyncio.run(exercise())
 
 
 def test_chat_waits_for_transcriptions_using_same_model_pipeline(monkeypatch, model):

@@ -46,7 +46,9 @@ matching checkpoint/tokenizer and explicit model policy; text-only remains the
 default. Embedding, native audio, video and PDF inputs are rejected. Keep
 checkpoint validation and engine settings in the model configuration. Existing
 Qwen/BGE models keep their original backend and execution environment with this
-recipe. The [unified image](README.unified.md) uses the shared vLLM 0.32 environment.
+recipe. The [Unified image](README.unified.md) uses a shared vLLM 0.34.0
+environment. To use the same model config across both images, omit
+`EXECUTION_ENV_PATH` so each backend wrapper selects its image's environment.
 
 The independent engine remains pinned to vLLM 0.32 / CUDA 12.9. Updating the
 classic base does not upgrade or remove it. Its native ABI policy is bound to

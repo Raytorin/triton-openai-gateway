@@ -23,11 +23,14 @@ curl -fsS http://127.0.0.1:8080/health
 curl -fsS http://127.0.0.1:8080/ready
 ```
 
-`/health` checks the FastAPI process. `/ready` returns success only when local
-Triton reports ready. A model can still be loading when strict Triton readiness
-is disabled; inspect the repository index for per-model state.
+`/health` checks the FastAPI process. `/live` checks the Gateway and Triton's
+server liveness. `/ready` requires local Triton to be ready and each model
+listed in `GATEWAY_REQUIRED_MODELS` to be ready in Triton and available in the
+Gateway's local registry. With an empty list it checks Triton alone. Configure
+required models with `readinessProbe.requiredModels` in Helm and load them at
+startup or through a management path available before the pod is ready.
 
-Successful GET/HEAD probes to `/health` and `/ready` produce completion logs
+Successful GET/HEAD probes to `/health`, `/live`, and `/ready` produce completion logs
 only at DEBUG. At the default INFO level, periodic probes are quiet; errors and
 redirects keep their normal log levels, and HTTP metrics remain enabled.
 
@@ -54,8 +57,9 @@ and SSE requests are interrupted. Concurrent requests share an in-progress
 restart. The default wait is 90 seconds; a timeout returns a nonzero code and
 does not cancel a restart already submitted to the supervisor.
 
-The supervisor and CLI share a private runtime directory,
-`/tmp/triton-gateway-<uid>` by default. It must belong to that user with mode
+The supervisor and CLI share a private runtime directory. Helm uses the
+pod-local `/var/run/triton-gateway/control`. The default outside Helm is
+`/tmp/triton-gateway-<uid>`. It must belong to that user with mode
 `0700`. If `GATEWAY_RUN_DIR` is customized, use the same value for both. The
 command is installed when the image is rebuilt; existing images do not gain it
 automatically. See [watchdog settings](configuration.md#gateway-watchdog).
@@ -203,18 +207,20 @@ gateway:
     generationTelemetry: true
     otel:
       enabled: true
-      endpoint: http://otel-collector.observability.svc:4318/v1/traces
+      endpoint: http://collector.example.com:4318/v1/traces
       sampleRatio: "0.05"
       serviceName: triton-openai-gateway
 
 triton:
   tracing:
     enabled: true
-    endpoint: http://otel-collector.observability.svc:4318/v1/traces
+    endpoint: http://collector.example.com:4318/v1/traces
     level: TIMESTAMPS
     rate: 0
     count: -1
 ```
+
+Use your collector's endpoint in both settings.
 
 The gateway propagates W3C `traceparent` to Triton. With `rate: 0`, Triton only
 traces requests selected by the gateway sampler, which keeps both spans in one
@@ -283,9 +289,9 @@ curl -fsS http://127.0.0.1:8000/v2/models/MODEL_NAME/ready
 ```
 
 Once the backend detects engine death, the model reports unready and the
-backend rejects new requests with Triton `UNAVAILABLE`. Models with
-`ENABLE_VLLM_HEALTH_CHECK=true` retain the existing unload on a failed
-request-time health check.
+backend rejects new requests with Triton `UNAVAILABLE`. Models outside the
+optional recovery policy retain the existing unload on a failed request-time
+health check if `ENABLE_VLLM_HEALTH_CHECK=true`.
 
 The backend logs `backend.stream_stalled` once per pause when streams have
 already received engine output, at least one is awaiting more, and no stream
@@ -309,6 +315,37 @@ Keep startup and liveness pointed at the server process. A failed readiness
 probe removes the pod from normal Service routing, including its management
 routes if they use the same Service. Use direct pod access for operator
 requests while the pod is unready.
+
+### vLLM stack capture and model recovery
+
+In Unified, set `TRITON_VLLM_STACK_DIR` to an existing absolute directory owned
+by the container UID with mode `0700`. After model startup, the vLLM
+shared-memory queue message or `backend.stream_stalled` triggers a snapshot.
+The queue message is logged at INFO and can trigger before the first token.
+The snapshot contains Python stacks from EngineCore and its registered workers.
+Linux and the container security profile must allow pidfd operations. Each
+session keeps rolling files for its processes. Retain completed session
+directories according to your operating policy.
+
+For automatic recovery, point `TRITON_VLLM_RECOVERY_CONFIG` at an
+operator-managed JSON file. Use Triton explicit model control and enable
+recovery only for models with one loaded version. Each entry carries the
+parameters from the last successful load, including any `config` and
+`file:...` overrides. An empty map uses the files in the model repository.
+
+```json
+{"MODEL_NAME": {"parameters": {}}}
+```
+
+After vLLM confirms engine failure, a separate local process checks the
+affected model and makes one bounded unload and load attempt. It waits for
+model readiness. The helper uses the Triton HTTP API on loopback
+(`TRITON_HTTP_PORT`, default `8000`). A stalled-stream warning alone only
+triggers diagnostics. Watch `backend.model_recovery_failed` for failures.
+Remove the entry before planned manual model control and serialize that
+operation with the same lock. The lock is under
+`/tmp/triton-vllm-recovery-<uid>/` and is named by the hex SHA-256 of
+`<port>/<model name>`. The Triton Model Control API has no conditional unload.
 
 ## Gateway generation timeouts
 

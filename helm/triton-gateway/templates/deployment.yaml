@@ -1,3 +1,22 @@
+{{- $overlappingPods := or (gt (int .Values.replicaCount) 1) (eq .Values.updateStrategy.type "RollingUpdate") -}}
+{{- $mediaOwnsTmp := and .Values.mediaPersistence.enabled (eq (clean .Values.mediaPersistence.mountPath) "/tmp") -}}
+{{- $persistentTmp := or .Values.modelStorage.persistence.enabled $mediaOwnsTmp (and .Values.mediaPersistence.enabled .Values.mediaPersistence.useAsTmpDir) -}}
+{{- $privateTmp := and $overlappingPods $persistentTmp -}}
+{{- $watcherWorkspacePath := ternary "/var/run/triton-watcher" "/tmp" $mediaOwnsTmp -}}
+{{- if and $privateTmp $mediaOwnsTmp -}}
+  {{- range .Values.modelStorage.mountPaths -}}
+    {{- if eq (clean .) $watcherWorkspacePath -}}
+      {{- fail (printf "modelStorage.mountPaths occupies %s, needed for pod-private watcher staging. Move that mount or change mediaPersistence.mountPath." $watcherWorkspacePath) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if $privateTmp -}}
+  {{- range .Values.extraVolumeMounts -}}
+    {{- if eq (clean .mountPath) $watcherWorkspacePath -}}
+      {{- fail (printf "extraVolumeMounts occupies %s, needed for pod-private watcher staging. Move that mount to another path." $watcherWorkspacePath) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -59,11 +78,12 @@ spec:
             - "--http-max-input-size={{ .Values.triton.httpMaxInputSize }}"
             {{- end }}
             {{- if .Values.triton.tracing.enabled }}
+            {{- $tritonOtelEndpoint := required "triton.tracing.endpoint is required when triton.tracing.enabled is true" (trim (default "" .Values.triton.tracing.endpoint)) }}
             - "--trace-config=mode=opentelemetry"
             - "--trace-config=level={{ .Values.triton.tracing.level }}"
             - "--trace-config=rate={{ .Values.triton.tracing.rate }}"
             - "--trace-config=count={{ .Values.triton.tracing.count }}"
-            - "--trace-config=opentelemetry,url={{ .Values.triton.tracing.endpoint }}"
+            - {{ printf "--trace-config=opentelemetry,url=%s" $tritonOtelEndpoint | quote }}
             - "--trace-config=opentelemetry,resource=service.name={{ .Values.triton.tracing.serviceName }}"
             {{- end }}
             {{- range .Values.triton.extraArgs }}
@@ -74,6 +94,10 @@ spec:
               value: http://127.0.0.1:8000
             - name: TRITON_GRPC_URL
               value: 127.0.0.1:8001
+            {{- with .Values.readinessProbe.requiredModels }}
+            - name: GATEWAY_REQUIRED_MODELS
+              value: {{ . | toJson | quote }}
+            {{- end }}
             {{- if .Values.gateway.modelsActiveDir }}
             - name: MODELS_ACTIVE_DIR
               value: {{ .Values.gateway.modelsActiveDir | quote }}
@@ -82,24 +106,42 @@ spec:
             {{- end }}
             - name: GATEWAY_PORT
               value: {{ .Values.gateway.port | quote }}
+            - name: GATEWAY_RUN_DIR
+              value: /var/run/triton-gateway/control
             - name: REQUEST_TIMEOUT_SECONDS
               value: {{ .Values.gateway.requestTimeoutSeconds | quote }}
             - name: GATEWAY_GENERATION_FIRST_TOKEN_TIMEOUT_SECONDS
               value: {{ .Values.gateway.generationFirstTokenTimeoutSeconds | quote }}
             - name: GATEWAY_GENERATION_IDLE_TIMEOUT_SECONDS
               value: {{ .Values.gateway.generationIdleTimeoutSeconds | quote }}
+            - name: GATEWAY_STREAM_SEND_TIMEOUT_SECONDS
+              value: {{ .Values.gateway.streamSendTimeoutSeconds | quote }}
             - name: GATEWAY_MAX_REQUEST_BODY_BYTES
               value: {{ .Values.gateway.maxRequestBodyBytes | quote }}
             - name: TOKENIZER_PRELOAD
               value: {{ .Values.gateway.tokenizerPreload | quote }}
             - name: GATEWAY_EMBEDDING_MAX_CONCURRENCY
               value: {{ .Values.gateway.embeddingMaxConcurrency | quote }}
+            - name: GATEWAY_EMBEDDING_MAX_BATCH_SIZE
+              value: {{ .Values.gateway.embeddingMaxBatchSize | quote }}
             - name: GATEWAY_MAX_INFLIGHT_REQUESTS
               value: {{ .Values.gateway.admission.maxInflight | quote }}
             - name: GATEWAY_MAX_QUEUE_SIZE
               value: {{ .Values.gateway.admission.maxQueue | quote }}
             - name: GATEWAY_QUEUE_TIMEOUT_SECONDS
               value: {{ .Values.gateway.admission.queueTimeoutSeconds | quote }}
+            - name: GATEWAY_ENGINE_MAX_INFLIGHT_REQUESTS
+              value: {{ .Values.gateway.admission.engineMaxInflight | quote }}
+            - name: GATEWAY_ENGINE_MAX_QUEUE_SIZE
+              value: {{ .Values.gateway.admission.engineMaxQueue | quote }}
+            - name: GATEWAY_ENGINE_QUEUE_TIMEOUT_SECONDS
+              value: {{ .Values.gateway.admission.engineQueueTimeoutSeconds | quote }}
+            {{- range $name, $limit := dict "MAX_INFLIGHT_TOKENS" .Values.gateway.admission.engineMaxInflightTokens "MAX_QUEUE_TOKENS" .Values.gateway.admission.engineMaxQueueTokens "MAX_INFLIGHT_MEDIA_BYTES" .Values.gateway.admission.engineMaxInflightMediaBytes "MAX_QUEUE_MEDIA_BYTES" .Values.gateway.admission.engineMaxQueueMediaBytes }}
+            {{- if ne (toString $limit) "" }}
+            - name: GATEWAY_ENGINE_{{ $name }}
+              value: {{ $limit | quote }}
+            {{- end }}
+            {{- end }}
             - name: GATEWAY_CHAT_MAX_INFLIGHT_REQUESTS
               value: {{ .Values.gateway.admission.chatMaxInflight | quote }}
             - name: GATEWAY_CHAT_MAX_QUEUE_SIZE
@@ -134,8 +176,12 @@ spec:
               value: {{ .Values.gateway.observability.generationTelemetry | quote }}
             - name: GATEWAY_OTEL_ENABLED
               value: {{ .Values.gateway.observability.otel.enabled | quote }}
+            {{- $gatewayOtelEndpoint := default "" .Values.gateway.observability.otel.endpoint }}
+            {{- if .Values.gateway.observability.otel.enabled }}
+            {{- $gatewayOtelEndpoint = required "gateway.observability.otel.endpoint is required when gateway.observability.otel.enabled is true" (trim $gatewayOtelEndpoint) }}
+            {{- end }}
             - name: GATEWAY_OTEL_ENDPOINT
-              value: {{ .Values.gateway.observability.otel.endpoint | quote }}
+              value: {{ $gatewayOtelEndpoint | quote }}
             - name: GATEWAY_OTEL_SAMPLE_RATIO
               value: {{ .Values.gateway.observability.otel.sampleRatio | quote }}
             - name: GATEWAY_OTEL_SERVICE_NAME
@@ -228,10 +274,13 @@ spec:
               value: {{ .Values.mediaPersistence.mountPath | quote }}
             - name: TRITON_MULTIMODAL_TMPDIR
               value: {{ .Values.mediaPersistence.mountPath | quote }}
-            {{- if .Values.mediaPersistence.useAsTmpDir }}
+            {{- end }}
+            {{- if $privateTmp }}
+            - name: TMPDIR
+              value: {{ $watcherWorkspacePath | quote }}
+            {{- else if and .Values.mediaPersistence.enabled .Values.mediaPersistence.useAsTmpDir }}
             - name: TMPDIR
               value: {{ .Values.mediaPersistence.mountPath | quote }}
-            {{- end }}
             {{- end }}
             {{- with .Values.gateway.extraEnv }}
             {{- toYaml . | nindent 12 }}
@@ -296,9 +345,17 @@ spec:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
             {{- range .Values.modelStorage.mountPaths }}
+            {{- if or (not (or $privateTmp $mediaOwnsTmp)) (ne (clean .) "/tmp") }}
             - name: model-storage
               mountPath: {{ . | quote }}
             {{- end }}
+            {{- end }}
+            {{- if $privateTmp }}
+            - name: watcher-workspace
+              mountPath: {{ $watcherWorkspacePath | quote }}
+            {{- end }}
+            - name: gateway-runtime
+              mountPath: /var/run/triton-gateway
             - name: home-storage
               mountPath: /home/triton-server
             {{- if .Values.sharedMemory.enabled }}
@@ -324,6 +381,15 @@ spec:
             sizeLimit: {{ . }}
             {{- end }}
           {{- end }}
+        {{- if $privateTmp }}
+        - name: watcher-workspace
+          emptyDir:
+            {{- with .Values.modelStorage.emptyDir.sizeLimit }}
+            sizeLimit: {{ . }}
+            {{- end }}
+        {{- end }}
+        - name: gateway-runtime
+          emptyDir: {}
         - name: home-storage
           emptyDir:
             {{- with .Values.homeStorage.sizeLimit }}

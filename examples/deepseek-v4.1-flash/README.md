@@ -1,11 +1,11 @@
 # DeepSeek V4.1 Flash: text and opt-in images
 
-Use [the Unified image](../../docker/README.unified.md) with vLLM 0.32 and CUDA
-12.9. The example also runs with [the additive DeepSeek build](../../docker/README.deepseek.md)
-when using a separate DeepSeek environment. The gateway profile supports text,
-reasoning and tools. The default profile accepts text only. The explicit
-configuration below enables images. Audio, video, PDF and embedding requests
-are rejected.
+Use [the Unified image](../../docker/README.unified.md) with vLLM 0.34.0 and CUDA
+13.0. The model config also works with [the additive DeepSeek build](../../docker/README.deepseek.md)
+with vLLM 0.32 and CUDA 12.9. The backend wrapper selects the image's Python
+environment. The profile supports text, reasoning and tools by default.
+Enable images through the model configuration below. Audio, video, PDF and
+embedding requests are rejected.
 
 1. Provide a complete snapshot of `deepseek-ai/DeepSeek-V4.1-Flash`, revision
    `314113f8a7dadb388215396ba5fbee2c610a04d6`, through a read-only immutable local
@@ -20,11 +20,14 @@ are rejected.
    rejected, so preflight checks the same root the engine opens. `model_weights`
    does not select the engine's primary weight source. `revision` records supplied
    provenance; it does not authenticate local files.
+   If you carried over an explicit `EXECUTION_ENV_PATH`, remove it from
+   `config.pbtxt` to let the image select its environment.
 3. Set `GPU_DEVICE_IDS` and `tensor_parallel_size` for the validated deployment.
    The example's TP=1/device 0 are editable placeholders, **not a fit claim**.
    Select `DEEPSEEK_CACHE_ARCH=smXX` using the actual validated GPU architecture,
    and mount a writable private `DEEPSEEK_CACHE_DIR` (default
-   `/tmp/triton-runtime-cache/vllm032-cu129`). For example, pass
+   `/tmp/triton-runtime-cache/vllm034-cu130` in Unified and
+   `/tmp/triton-runtime-cache/vllm032-cu129` in the additive image). For example, pass
    `-e DEEPSEEK_CACHE_ARCH=<validated-sm-token> -e DEEPSEEK_CACHE_DIR=/runtime-cache`
    with a writable `/runtime-cache` mount. These are process environment settings,
    not model.json engine keys. Do not use `cpu`/`unqualified` for engine startup.

@@ -16,7 +16,20 @@ import sys
 
 ENV_ROOT = Path('/opt/envs/vllm032-cu129')
 CUDA_ROOT = Path('/opt/cuda/12.9')
+RUNTIME_TOOLKITS = {
+    ENV_ROOT: CUDA_ROOT,
+    Path('/opt/envs/vllm034-cu130'): Path('/opt/cuda/13.0'),
+}
 MODULES = ('torch', 'vllm', 'transformers', 'pydantic', 'flashinfer')
+
+
+def current_runtime_roots():
+    """Bind the model to the toolkit paired with its preselected interpreter."""
+    root = Path(sys.prefix).resolve()
+    cuda = RUNTIME_TOOLKITS.get(root)
+    if cuda is None:
+        raise RuntimeError(f'Unsupported DeepSeek execution environment: {root}')
+    return root, cuda
 
 
 def _within(path, root):
@@ -102,7 +115,7 @@ def prepare_environment(root=ENV_ROOT, cuda=CUDA_ROOT, *, stub=False):
     arch = environment.get('DEEPSEEK_CACHE_ARCH','unqualified')
     if not re.fullmatch(r'(?:sm[0-9]{2,3}[af]?|cpu|unqualified)', arch):
         raise RuntimeError(f'Invalid DEEPSEEK_CACHE_ARCH: {arch}')
-    cache_base = Path(environment.get('DEEPSEEK_CACHE_DIR','/tmp/triton-runtime-cache/vllm032-cu129')).resolve()
+    cache_base = Path(environment.get('DEEPSEEK_CACHE_DIR', f'/tmp/triton-runtime-cache/{root.name}')).resolve()
     if _within(cache_base, root) or _within(cache_base, cuda):
         raise RuntimeError('Mutable caches must be outside immutable environment/toolkit')
     namespace = cache_base / arch
@@ -178,10 +191,13 @@ def bootstrap(root=ENV_ROOT, cuda=CUDA_ROOT, trusted_paths=()):
         raise RuntimeError(f'Python prefix/exec_prefix must select {root}')
     python = root/'bin/python3.12'
     if not python.is_file() or not (cuda/'bin/nvcc').is_file():
-        raise RuntimeError('DeepSeek environment Python and CUDA 12.9 compiler must exist')
+        raise RuntimeError(f'DeepSeek interpreter {python} and CUDA compiler {cuda / "bin/nvcc"} must exist')
     canonical = os.pathsep.join(map(str,native_library_paths(root,cuda)))
+    # The native stub only removes the redundant first path when a model
+    # supplies EXECUTION_ENV_PATH. The same trusted directories are in use.
+    with_stub_prefix = os.pathsep.join((str(root/'lib'), canonical))
     if (os.environ.get('DEEPSEEK_PREEXEC_NATIVE_PATH') != hashlib.sha256(canonical.encode()).hexdigest()
-            or os.environ.get('LD_LIBRARY_PATH') != canonical):
+            or os.environ.get('LD_LIBRARY_PATH') not in (canonical, with_stub_prefix)):
         raise RuntimeError('DeepSeek requires its pre-exec native launcher; late LD_LIBRARY_PATH changes are unsafe')
     native = validate_native_maps(root,cuda)
     libpython = [path for path in native if 'libpython3.12' in path]

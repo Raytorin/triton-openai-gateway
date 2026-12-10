@@ -1,22 +1,35 @@
 # SPDX-FileCopyrightText: 2026 Raytorin
 # SPDX-License-Identifier: Apache-2.0
 
-import asyncio
 import array
 import base64
-import anyio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import json
+import os
 from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException, Response
 
-from .cpu_work import checkpoint
+from .batch import run_bounded_batch
+from .cpu_work import checkpoint, run_cpu
+from .media_preprocessing import (
+    VllmMediaProcessingError,
+    _positive_int,
+    _read_json,
+    load_vllm_media_settings,
+)
 from .metrics import SPARSE_EMBEDDING_SIZE
-
-from .schemas import EmbeddingsRequest, HybridEmbeddingsRequest
+from .multimodal import (
+    MediaPayloads,
+    classify_media,
+    normalize_message_content,
+)
+from .prompt import render_chat_prompt
+from .schemas import EmbeddingsRequest, HybridEmbeddingsRequest, MessageEmbeddingsRequest
+from .triton_client import validate_embedding_media_inputs
+from .vllm_media import materialize_native_remote_media
 
 
 @dataclass(frozen=True)
@@ -26,6 +39,136 @@ class HybridEmbeddingSettings:
     max_batch_size: int = 32
     default_sparse_top_k: int | None = None
     max_sparse_top_k: int = 8192
+
+
+_EMBEDDING_MODALITIES = frozenset({"text", "image", "video"})
+_EMBEDDING_CONTENT_PARTS = frozenset({"text", "image", "image_url", "video", "video_url"})
+
+
+@dataclass(frozen=True)
+class MultimodalEmbeddingSettings:
+    modalities: frozenset[str]
+    default_instruction: str = ""
+    add_generation_prompt: bool = True
+
+
+def load_multimodal_embedding_settings(model_path: Path) -> MultimodalEmbeddingSettings:
+    config_path = model_path / "gateway.json"
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return MultimodalEmbeddingSettings(frozenset())
+    except (OSError, ValueError) as exc:
+        raise HTTPException(500, "Unable to read embedding model configuration") from exc
+
+    if not isinstance(config, dict) or not isinstance(config.get("embeddings", {}), dict):
+        raise HTTPException(500, "gateway.json embeddings must be an object")
+    settings = config.get("embeddings", {}).get("multimodal", {})
+    if not isinstance(settings, dict) or type(settings.get("enabled", False)) is not bool:
+        raise HTTPException(500, "embeddings.multimodal must be an object with a boolean enabled flag")
+    if not settings.get("enabled"):
+        return MultimodalEmbeddingSettings(frozenset())
+
+    modalities = settings.get("modalities")
+    if (
+        not isinstance(modalities, list)
+        or not modalities
+        or any(not isinstance(kind, str) or kind not in _EMBEDDING_MODALITIES for kind in modalities)
+    ):
+        raise HTTPException(500, "embeddings.multimodal.modalities must list text, image or video")
+    instruction = settings.get("default_instruction", "")
+    add_generation_prompt = settings.get("add_generation_prompt", True)
+    if not isinstance(instruction, str) or type(add_generation_prompt) is not bool:
+        raise HTTPException(
+            500, "embeddings.multimodal requires a string instruction and boolean add_generation_prompt",
+        )
+    return MultimodalEmbeddingSettings(frozenset(modalities), instruction, add_generation_prompt)
+
+
+def _embedding_message_content(
+    content: str | list[dict[str, Any]], *, instruction: bool = False,
+) -> str | list[dict[str, Any]]:
+    if isinstance(content, list):
+        allowed = {"text"} if instruction else _EMBEDDING_CONTENT_PARTS
+        for part in content:
+            kind = part.get("type")
+            if not isinstance(kind, str) or kind not in allowed:
+                raise HTTPException(400, "Unsupported embedding message content part")
+            if set(part) - {"type", kind}:
+                raise HTTPException(400, "Unexpected fields on embedding message content part")
+            if kind == "text" and not isinstance(part.get("text"), str):
+                raise HTTPException(400, "Embedding message text must be a string")
+    return normalize_message_content(content)
+
+
+def _validate_media_counts(model_path: Path, media: MediaPayloads, image_default: int) -> None:
+    max_items = _positive_int(os.environ.get("VLLM_MULTIMODAL_MAX_MEDIA_ITEMS"), 64)
+    if len(media.order) > max_items:
+        raise HTTPException(413, f"Embedding request allows up to {max_items} media items")
+    limits = _read_json(model_path / "model.json").get("limit_mm_per_prompt")
+    limits = limits if isinstance(limits, dict) else {}
+    for kind, count, default in (
+        ("image", len(media.images), image_default), ("video", len(media.videos), max_items),
+    ):
+        limit = limits.get(kind)
+        if isinstance(limit, dict):
+            limit = limit.get("count")
+        limit = limit if type(limit) is int and limit >= 0 else default
+        if count > limit:
+            raise HTTPException(400, f"Embedding request allows up to {limit} {kind} items")
+
+
+async def prepare_message_embedding(
+    request: MessageEmbeddingsRequest,
+    model_path: Path,
+    get_tokenizer,
+    *,
+    settings: MultimodalEmbeddingSettings | None = None,
+) -> tuple[str, MediaPayloads]:
+    settings = settings if settings is not None else load_multimodal_embedding_settings(model_path)
+    if not settings.modalities:
+        raise HTTPException(400, "This model is not configured for embedding messages")
+    content = _embedding_message_content(request.messages[-1].content)
+    instruction = (
+        _embedding_message_content(request.messages[0].content, instruction=True)
+        if len(request.messages) == 2 else settings.default_instruction
+    )
+    conversation = []
+    if instruction:
+        conversation.append({"role": "system", "content": instruction})
+    conversation.append({"role": "user", "content": content})
+    conversation, media = await run_cpu(classify_media, conversation)
+    has_text = bool(content.strip()) if isinstance(content, str) else any(
+        part["type"] == "text" and part["text"].strip() for part in content
+    )
+    modalities = set(media.order)
+    if has_text:
+        modalities.add("text")
+    if not modalities:
+        raise HTTPException(400, "Embedding message content must not be empty")
+    if unsupported := modalities - settings.modalities:
+        raise HTTPException(400, "Unsupported embedding modalities: " + ", ".join(sorted(unsupported)))
+
+    tokenizer, _ = await get_tokenizer(request.model)
+    prompt = await run_cpu(
+        render_chat_prompt, tokenizer, conversation, add_generation_prompt=settings.add_generation_prompt,
+    )
+    if not media.has_any:
+        return prompt, media
+
+    media_settings = load_vllm_media_settings(model_path)
+    _validate_media_counts(model_path, media, media_settings.image_limit)
+    await validate_embedding_media_inputs(request.model, media)
+    try:
+        media = await materialize_native_remote_media(model_path, media)
+    except VllmMediaProcessingError as exc:
+        raise HTTPException(exc.status_code, exc.detail) from exc
+    return prompt, replace(media, parameters={
+        "image_max_pixels": media_settings.image_max_pixels,
+        "video_fps": media_settings.video_fps,
+        "video_max_frames": media_settings.video_max_frames,
+        "video_max_pixels": media_settings.video_max_pixels,
+    })
 
 
 _HYBRID_REQUEST_FIELDS = frozenset(
@@ -43,6 +186,8 @@ def reject_hybrid_options_on_dense_endpoint(request: EmbeddingsRequest) -> None:
     extras = request.model_extra or {}
     hybrid_fields = set(extras) & _HYBRID_REQUEST_FIELDS
     nested_extra_body = extras.get("extra_body")
+    if "messages" in extras or (isinstance(nested_extra_body, dict) and "messages" in nested_extra_body):
+        raise HTTPException(400, "Specify either input or messages for embeddings")
     if isinstance(nested_extra_body, dict):
         hybrid_fields.update(set(nested_extra_body) & _HYBRID_REQUEST_FIELDS)
     if not hybrid_fields:
@@ -291,36 +436,8 @@ def encode_embedding(embedding: list[float], encoding_format: str) -> list[float
 
 
 async def run_embedding_batch(model_inputs, infer, concurrency: int):
-    """Bound task count as well as backend calls; drain all workers on failure."""
-    pending = iter(enumerate(model_inputs))
-    results = [None] * len(model_inputs)
-
-    async def worker():
-        for index, model_input in pending:
-            value, tokens = await infer(model_input)
-            results[index] = (index, value, tokens)
-
-    tasks = [asyncio.create_task(worker()) for _ in range(min(concurrency, len(model_inputs)))]
-    batch = asyncio.gather(*tasks)
-    try:
-        await asyncio.shield(batch)
-    finally:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        drained = asyncio.gather(*tasks, return_exceptions=True)
-        interrupted = False
-        with anyio.CancelScope(shield=True):
-            while not drained.done():
-                try:
-                    await asyncio.shield(drained)
-                except asyncio.CancelledError:
-                    interrupted = True
-        if batch.done() and not batch.cancelled():
-            batch.exception()
-        if interrupted:
-            raise asyncio.CancelledError()
-    return results
+    results = await run_bounded_batch(model_inputs, infer, concurrency)
+    return [(index, value, tokens) for index, (value, tokens) in enumerate(results)]
 
 
 def render_embedding_response(model, results, encoding_format, usage, output_types=None) -> Response:

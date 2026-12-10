@@ -14,7 +14,7 @@ import pytest
 
 
 SCRIPT = Path(__file__).with_name("runtime_unified_smoke.py")
-RUNTIME = Path("/opt/envs/vllm032-cu129")
+RUNTIME = Path("/opt/envs/vllm034-cu130")
 CACHE = Path("/tmp/unified-smoke/cache")
 STUB = "/opt/tritonserver/backends/python/triton_python_backend_stub.native"
 
@@ -30,40 +30,40 @@ def smoke():
 def valid_report():
     report = {
         "model": "unified_probe", "echo": "contract-test", "pid": 4321,
-        "instance": "fresh-instance", "prefix": "/opt/envs/vllm032-cu129",
+        "instance": "fresh-instance", "prefix": "/opt/envs/vllm034-cu130",
         "python": "3.12.15", "executable": STUB,
-        "sys_executable": "/opt/envs/vllm032-cu129/bin/python3.12",
-        "module_versions": {"torch": "2.13.0+cu129", "vllm": "0.32.0",
-                            "transformers": "5.19.0", "numpy": "2.3.5"},
+        "sys_executable": "/opt/envs/vllm034-cu130/bin/python3.12",
+        "module_versions": {"torch": "2.14.0+cu130", "vllm": "0.34.0",
+                            "transformers": "5.22.2", "numpy": "2.3.5"},
         "native_argv": [STUB, "/tmp/models/unified_probe/1/model.py", "shared-memory"],
-        "versions": {"torch": "2.13.0+cu129", "vllm": "0.32.0+cu129",
-                     "transformers": "5.19.0", "numpy": "2.3.5"},
+        "versions": {"torch": "2.14.0+cu130", "vllm": "0.34.0",
+                     "transformers": "5.22.2", "numpy": "2.3.5"},
         "modules": {
-            "torch": "/opt/envs/vllm032-cu129/lib/python3.12/site-packages/torch/__init__.py",
-            "vllm": "/opt/envs/vllm032-cu129/lib/python3.12/site-packages/vllm/__init__.py",
-            "transformers": "/opt/envs/vllm032-cu129/lib/python3.12/site-packages/transformers/__init__.py",
-            "numpy": "/opt/envs/vllm032-cu129/lib/python3.12/site-packages/numpy/__init__.py",
+            "torch": "/opt/envs/vllm034-cu130/lib/python3.12/site-packages/torch/__init__.py",
+            "vllm": "/opt/envs/vllm034-cu130/lib/python3.12/site-packages/vllm/__init__.py",
+            "transformers": "/opt/envs/vllm034-cu130/lib/python3.12/site-packages/transformers/__init__.py",
+            "numpy": "/opt/envs/vllm034-cu130/lib/python3.12/site-packages/numpy/__init__.py",
         },
-        "engine_origins": {"torch._C": "/opt/envs/vllm032-cu129/lib/python3.12/site-packages/torch/_C.so"},
-        "native_libraries": ["/opt/envs/vllm032-cu129/lib/libpython3.12.so.1.0",
-                             "/opt/envs/vllm032-cu129/lib/python3.12/site-packages/torch/lib/libtorch_cpu.so"],
-        "sys_path": ["/opt/envs/vllm032-cu129/lib/python3.12/site-packages"],
+        "engine_origins": {"torch._C": "/opt/envs/vllm034-cu130/lib/python3.12/site-packages/torch/_C.so"},
+        "native_libraries": ["/opt/envs/vllm034-cu130/lib/libpython3.12.so.1.0",
+                             "/opt/envs/vllm034-cu130/lib/python3.12/site-packages/torch/lib/libtorch_cpu.so"],
+        "sys_path": ["/opt/envs/vllm034-cu130/lib/python3.12/site-packages"],
         "pb_utils_tensor_module": "c_python_backend_utils", "cuda_initialized": False,
-        "torch_cuda": "12.9", "cache_arch": "cpu", "cache_root": "/tmp/unified-smoke/cache",
+        "torch_cuda": "13.0", "cache_arch": "cpu", "cache_root": "/tmp/unified-smoke/cache",
         "caches": {"VLLM_CACHE_ROOT": "/tmp/unified-smoke/cache/cpu/vllm",
                    "TORCH_HOME": "/tmp/unified-smoke/cache/cpu/torch",
                    "TRITON_CACHE_DIR": "/tmp/unified-smoke/cache/cpu/triton",
                    "HF_MODULES_CACHE": "/tmp/unified-smoke/cache/cpu/hf-modules",
                    "PYTHONPYCACHEPREFIX": "/tmp/unified-smoke/cache/cpu/python-pycache"},
-        "pythonhome": "/opt/envs/vllm032-cu129", "virtual_env": "/opt/envs/vllm032-cu129",
+        "pythonhome": "/opt/envs/vllm034-cu130", "virtual_env": "/opt/envs/vllm034-cu130",
         "worker_method": "spawn", "downloads_disabled": "1",
     }
     child = {key: deepcopy(report[key]) for key in ("prefix", "python", "versions",
              "module_versions", "modules", "engine_origins", "native_libraries", "sys_path",
              "cuda_initialized", "torch_cuda", "cache_arch", "cache_root", "caches",
              "pythonhome", "virtual_env", "worker_method", "downloads_disabled")}
-    child.update(pid=4322, parent_pid=4321, executable="/opt/envs/vllm032-cu129/bin/python3.12",
-                 sys_executable="/opt/envs/vllm032-cu129/bin/python3.12",
+    child.update(pid=4322, parent_pid=4321, executable="/opt/envs/vllm034-cu130/bin/python3.12",
+                 sys_executable="/opt/envs/vllm034-cu130/bin/python3.12",
                  start_method="spawn", native_backend_module=False)
     report["child"] = child
     return report
@@ -77,11 +77,22 @@ def test_native_report_accepts_consistent_actual_runtime_evidence():
     validate(valid_report())
 
 
+def test_native_core_must_map_only_the_retained_cuda_runtime():
+    module = smoke()
+    native = f'1234-5678 r-xp 00000000 00:00 1 {module.CORE_CUDART}\n'
+    inference = '1234-5678 r-xp 00000000 00:00 1 /opt/cuda/13.0/lib64/libcudart.so.13.0.96\n'
+    assert module.validate_core_runtime(native) == str(module.CORE_CUDART)
+    for maps in ('', inference, native + inference):
+        with pytest.raises(RuntimeError, match='Unexpected native Triton CUDA runtime'):
+            module.validate_core_runtime(maps)
+
+
 @pytest.mark.parametrize("field,value", [
     ("prefix", "/usr/local"), ("pythonhome", "/foreign/python"),
     ("pb_utils_tensor_module", "mock_backend"), ("cuda_initialized", True),
     ("echo", "stale-request"), ("cache_arch", "sm90"),
-    ("cache_root", "/opt/envs/vllm032-cu129/cache"),
+    ("cache_root", "/opt/envs/vllm034-cu130/cache"),
+    ("ld_preload", "/foreign/libcudart.so.13"),
 ])
 def test_native_report_rejects_wrong_runtime_ipc_or_request(field, value):
     report = valid_report()
@@ -106,7 +117,7 @@ def test_native_report_rejects_loader_cache_and_abi_mismatches(change):
     elif change == "sys_path":
         report["sys_path"].append("/usr/local/lib/python3.12/dist-packages")
     elif change == "cache":
-        report["caches"]["TORCH_HOME"] = "/opt/envs/vllm032-cu129/cache"
+        report["caches"]["TORCH_HOME"] = "/opt/envs/vllm034-cu130/cache"
     elif change == "torch_version":
         report["versions"]["torch"] = "2.14.0a0"
     else:
@@ -141,11 +152,15 @@ def test_cleanup_kills_stubborn_owned_child_without_touching_other_process(tmp_p
     ready = tmp_path / "child-pid"
     source = (
         "import os, signal, time\n"
+        "from pathlib import Path\n"
         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
         "child = os.fork()\n"
         "if child == 0:\n"
         "    while True: time.sleep(1)\n"
-        f"open({str(ready)!r}, 'w').write(str(child))\n"
+        f"ready = Path({str(ready)!r})\n"
+        "pending = ready.with_suffix('.pending')\n"
+        "pending.write_text(str(child), encoding='ascii')\n"
+        "pending.replace(ready)\n"
         "while True: time.sleep(1)\n"
     )
     owned = subprocess.Popen([sys.executable, "-c", source], start_new_session=True)
@@ -180,8 +195,8 @@ def test_cleanup_kills_stubborn_owned_child_without_touching_other_process(tmp_p
 
 
 @pytest.mark.parametrize("index,path", [
-    (0, "/opt/cuda/12.9/lib64/libpython3.12.so.1.0"),
-    (1, "/opt/cuda/12.9/lib64/libtorch_cpu.so"),
+    (0, "/opt/cuda/13.0/lib64/libpython3.12.so.1.0"),
+    (1, "/opt/cuda/13.0/lib64/libtorch_cpu.so"),
 ])
 def test_engine_libraries_must_come_from_python_runtime_not_toolkit(index, path):
     report = valid_report()
@@ -321,14 +336,14 @@ def test_generated_spawn_helper_bounds_a_stuck_child(tmp_path):
 def test_real_spawned_static_python_needs_no_separate_libpython_mapping():
     report = valid_report()
     report["child"]["native_libraries"] = [
-        "/opt/envs/vllm032-cu129/lib/python3.12/site-packages/torch/lib/libtorch_cpu.so"]
+        "/opt/envs/vllm034-cu130/lib/python3.12/site-packages/torch/lib/libtorch_cpu.so"]
     validate(report)
 
 
 def test_static_child_cannot_forge_selected_interpreter_with_foreign_executable():
     report = valid_report()
     report["child"]["native_libraries"] = [
-        "/opt/envs/vllm032-cu129/lib/python3.12/site-packages/torch/lib/libtorch_cpu.so"]
+        "/opt/envs/vllm034-cu130/lib/python3.12/site-packages/torch/lib/libtorch_cpu.so"]
     report["child"]["executable"] = "/usr/bin/python3.12"
     with pytest.raises(RuntimeError, match="child.*executable"):
         validate(report)
@@ -337,7 +352,7 @@ def test_static_child_cannot_forge_selected_interpreter_with_foreign_executable(
 def test_embedded_cpp_parent_still_requires_selected_shared_libpython():
     report = valid_report()
     report["native_libraries"] = [
-        "/opt/envs/vllm032-cu129/lib/python3.12/site-packages/torch/lib/libtorch_cpu.so"]
+        "/opt/envs/vllm034-cu130/lib/python3.12/site-packages/torch/lib/libtorch_cpu.so"]
     with pytest.raises(RuntimeError, match="libpython3.12"):
         validate(report)
 

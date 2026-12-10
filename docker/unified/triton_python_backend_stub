@@ -1,4 +1,4 @@
-#!/opt/envs/vllm032-cu129/bin/python3.12 -I
+#!/opt/envs/vllm034-cu130/bin/python3.12 -I
 # SPDX-License-Identifier: Apache-2.0
 """Keep Triton's stock argv/IPC ABI while selecting the common runtime first."""
 import importlib.util

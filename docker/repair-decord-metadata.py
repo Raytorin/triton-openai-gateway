@@ -6,6 +6,7 @@ WHEEL (and rewrites top_level.txt without rehashing RECORD). Compare installed
 payloads to the hash-locked archive itself, never to its stale RECORD digests.
 This is intentionally restricted to one artifact and qualified execution env.
 """
+import argparse
 import base64
 import csv
 from email.parser import BytesParser
@@ -68,9 +69,11 @@ def record_names(data, expected):
         raise RuntimeError('Installed Decord RECORD file list differs from the verified installation')
 
 
-def repair(wheelhouse):
-    if (sys.prefix != str(ENV_ROOT) or sys.exec_prefix != str(ENV_ROOT)
-            or ENV_ROOT.resolve() != ENV_ROOT):
+def repair(wheelhouse, *, env_root=None, artifact_root=None):
+    env_root = ENV_ROOT if env_root is None else Path(env_root)
+    artifact_root = ARTIFACT_ROOT if artifact_root is None else Path(artifact_root)
+    if (sys.prefix != str(env_root) or sys.exec_prefix != str(env_root)
+            or env_root.resolve() != env_root):
         raise RuntimeError('Decord correction requires the owned execution environment')
     if (tuple(sys.version_info[:3]) != (3, 12, 15) or platform.system() != 'Linux'
             or platform.machine() != 'x86_64'):
@@ -78,7 +81,7 @@ def repair(wheelhouse):
     libc, version = platform.libc_ver()
     if libc != 'glibc' or not re.fullmatch(r'\d+\.\d+(?:\.\d+)*', version) or tuple(map(int, version.split('.'))) < (2, 12):
         raise RuntimeError('Decord correction requires glibc >= 2.12 for manylinux2010')
-    site = ENV_ROOT / 'lib/python3.12/site-packages'
+    site = env_root / 'lib/python3.12/site-packages'
     if sorted(p.name for p in site.glob('decord*.dist-info')) != [DIST]:
         raise RuntimeError('Unexpected Decord distribution/version layout')
     distributions = list(importlib.metadata.distributions(path=[str(site)]))
@@ -155,7 +158,7 @@ def repair(wheelhouse):
             encoded = base64.urlsafe_b64encode(bytes.fromhex(digest)).decode().rstrip('=')
             writer.writerow((name, 'sha256=' + encoded, size))
     new_record = buffer.getvalue().encode('utf-8')
-    report_path = ARTIFACT_ROOT / 'decord-metadata-repair.json'
+    report_path = artifact_root / 'decord-metadata-repair.json'
     if report_path.resolve() != report_path:
         raise RuntimeError('Decord derivation path must be an owned regular path')
     prior = None
@@ -174,7 +177,7 @@ def repair(wheelhouse):
                RECORD: {'before_sha256': sha(original_record), 'after_sha256': sha(new_record)}}
     report = {'schema': 1, 'policy': 'decord-0.6.0-qualified-filename-tag-v1',
               'source': {'url': SOURCE_URL, 'filename': WHEEL_NAME, 'sha256': SOURCE_SHA256},
-              'runtime': {'prefix': str(ENV_ROOT), 'python': '3.12.15', 'numpy': '2.3.5',
+              'runtime': {'prefix': str(env_root), 'python': '3.12.15', 'numpy': '2.3.5',
                           'system': 'Linux', 'machine': 'x86_64', 'libc': {'name': libc, 'version': version}},
               'tags': {'before': 'cp36-cp36m-manylinux2010_x86_64', 'after': 'py3-none-manylinux2010_x86_64'},
               'repair_script_sha256': file_digest(Path(__file__).resolve()), 'changes': changes,
@@ -185,7 +188,7 @@ def repair(wheelhouse):
             raise RuntimeError('Decord repair provenance/RECORD integrity mismatch')
         return report
     # All validation and derivation are complete before changing installed files.
-    ARTIFACT_ROOT.mkdir(parents=True, exist_ok=True)
+    artifact_root.mkdir(parents=True, exist_ok=True)
     (site / WHEEL).write_bytes(NEW_WHEEL)
     (site / RECORD).write_bytes(new_record)
     report_path.write_text(json.dumps(report, sort_keys=True, indent=2) + '\n')
@@ -193,7 +196,12 @@ def repair(wheelhouse):
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--wheelhouse', type=Path, default=Path('/tmp/deepseek-wheelhouse'))
+    parser.add_argument('--root', type=Path, default=ENV_ROOT)
+    parser.add_argument('--artifacts', type=Path, default=ARTIFACT_ROOT)
+    args = parser.parse_args()
     try:
-        repair(Path('/tmp/deepseek-wheelhouse'))
+        repair(args.wheelhouse, env_root=args.root, artifact_root=args.artifacts)
     except (RuntimeError, OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
         sys.exit(f'Decord metadata repair refused: {exc}')

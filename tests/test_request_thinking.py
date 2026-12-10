@@ -113,7 +113,8 @@ def endpoint(tmp_path):
     async def stream(operation, model, inputs, outputs, **kwargs):
         data = inputs[0]
         records.append((data.prompt, dict(data.sampling)))
-        for chunk in (output(data.prompt)[:8], output(data.prompt)):
+        text = output(data.prompt)
+        for chunk in (text[:8], text[8:]):
             await asyncio.sleep(0)
             yield SimpleNamespace(as_numpy=lambda name, chunk=chunk:
                 np.asarray([chunk.encode()], dtype=np.object_) if name == "text_output" else None)

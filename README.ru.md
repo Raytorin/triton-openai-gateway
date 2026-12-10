@@ -156,10 +156,8 @@ docker build \
 
 Версии добавленных Python-зависимостей закреплены и проверяются во время сборки.
 
-Это поддерживаемый официальный/legacy runtime. Отдельная сборка с vLLM `0.32`
-включается явно; её шаги и границы проверки описаны в
-[руководстве по вариантам runtime](docker/README.unified.ru.md). Оба варианта
-получают актуальный код gateway; обновления официального образа NVIDIA сохраняются.
+Это поддерживаемый официальный образ. Сборка Unified с vLLM `0.34.0` и её
+проверки описаны в [руководстве по вариантам runtime](docker/README.unified.ru.md).
 
 ### 2. Подготовка модели
 
@@ -245,8 +243,10 @@ embeddings и rerank находятся в [примерах API](examples/REQUE
 | `POST /v1/responses`, `POST /responses` | Responses без хранения, JSON/SSE и история на стороне клиента |
 | `POST /v1/chat/completions` | Чат, tools и мультимодальные запросы |
 | `POST /v1/audio/transcriptions` | Распознавание речи из загруженного файла |
-| `POST /v1/embeddings` | Текстовые embeddings |
+| `POST /v1/embeddings` | Dense-эмбеддинги текста, изображений и видео для настроенных моделей |
 | `POST /v1/hybrid_embeddings` | Dense и лексические sparse embeddings BGE-M3 |
+| `POST /v1/pooling` | Плотные и токенные векторы для настроенных pooling-моделей |
+| `POST /v1/systemone` | [Структурированные решения](docs/systemone.md) для настроенных моделей |
 | `POST /rerank`, `/v1/rerank`, `/v2/rerank` | Reranking документов |
 
 OpenAI-совместимые маршруты возвращают ошибки в полях `error.message`,
@@ -260,9 +260,9 @@ Raw Triton HTTP, gRPC и metrics остаются доступными на по
 ### Транскрипция аудио
 
 Задайте переменную `GATEWAY_AUDIO_TRANSCRIPTION_MODELS` в окружении gateway.
-Поддерживаются модели Whisper в формате Transformers. В Helm переменную
-можно передать через `gateway.extraEnv`. Пример для Whisper Large, если
-веса доступны по пути `/models/whisper-large`.
+В Helm её можно передать через `gateway.extraEnv`. По умолчанию используется
+бэкенд `whisper` для моделей в формате Transformers. Пример для Whisper Large,
+если веса доступны по пути `/models/whisper-large`.
 
 ```json
 {"openai/whisper-large":{"model":"/models/whisper-large","device":"-1"}}
@@ -279,7 +279,8 @@ curl http://localhost:8080/v1/audio/transcriptions \
   -F 'file=@sample.wav'
 ```
 
-Файл передаётся через multipart. Лимиты — 25 МиБ на файл и час аудио.
+Файл передаётся через multipart. Лимит на файл — 25 МиБ. Для Whisper лимит
+длительности — один час аудио.
 Можно указать язык через `language`, подсказку через `prompt` и температуру
 через `temperature`. Подсказка может содержать до 224 токенов Whisper.
 По умолчанию ответ содержит текст в поле `text`. Через `response_format`
@@ -291,6 +292,24 @@ curl http://localhost:8080/v1/audio/transcriptions \
 Параметры профиля `chunk_length_s` и `stride_length_s` управляют транскрипцией
 без таймкодов.
 
+Для ASR-модели в Triton укажите `backend: triton_asr`. Поле `model` задаёт имя
+модели в Triton, а `max_duration_seconds` — лимит длительности после
+декодирования. [Профиль GigaAM-Multilingual-v2](examples/gigaam-multilingual-v2/README.ru.md)
+работает внутри Triton через Python backend и ONNX Runtime CUDA. Ниже приведён
+пример профиля для экспортированного ансамбля GigaAM v3 E2E RNNT.
+[Инструкция разработчиков GigaAM](https://github.com/salute-developers/GigaAM/blob/7447938d791c4f3e643386ee22c33777004293a5/triton_scripts/README.md)
+
+```json
+{"gigaam-v3":{"backend":"triton_asr","model":"gigaam_rnnt_onnx","max_duration_seconds":25,"language":"ru"}}
+```
+
+Модель в Triton принимает одноканальное аудио 16 кГц через одномерный тензор
+`audio_batch` (FP32) и число отсчётов через одномерный `audio_lengths` (INT64).
+Каждому файлу соответствует одна строка UTF-8 в `texts` (BYTES). Доступны
+форматы `json` и `text`. Поле `language` в профиле позволяет указать в запросе
+этот язык. Для таймкодов, подсказок, ненулевой `temperature` и записей длиннее
+настроенного лимита gateway возвращает HTTP 400.
+
 ## Документация
 
 | Документ | Содержание |
@@ -301,7 +320,7 @@ curl http://localhost:8080/v1/audio/transcriptions \
 | [Эксплуатация](docs/operations.ru.md) | Health, метрики, логи, tracing и диагностика |
 | [Миграция на Triton 26.10](docs/migration-26.10.ru.md) | Runtime pins и ограничения совместимости |
 | [Миграция на Triton 26.09](docs/migration-26.09.ru.md) | Предыдущая матрица runtime |
-| [Варианты runtime и unified-сборка](docker/README.unified.ru.md) | Обновления официального runtime, сборка с vLLM 0.32, проверки и откат |
+| [Варианты runtime и unified-сборка](docker/README.unified.ru.md) | Сборка Unified с vLLM 0.34, проверки, обновление официального образа и откат |
 | [Sparse и hybrid embeddings](docs/sparse-embeddings.ru.md) | Запросы BGE-M3, параметры и формат sparse-векторов |
 | [Примеры API](examples/REQUEST_EXAMPLES.md) | Чат, media, tools, embeddings и rerank |
 | [Собственный backend](backends/vllm_multimodal/README.ru.md) | Контракт нативных мультимодальных input Triton |

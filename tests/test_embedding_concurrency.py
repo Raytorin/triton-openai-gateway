@@ -1,6 +1,7 @@
 import asyncio
 import json
 import threading
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
@@ -14,6 +15,55 @@ from gateway.schemas import EmbeddingsRequest
 @pytest.fixture
 def anyio_backend():
     return 'asyncio'
+
+
+@pytest.mark.anyio
+async def test_dense_batch_limit_rejects_before_tokenization_and_inference(tmp_path, monkeypatch):
+    monkeypatch.setenv("GATEWAY_EMBEDDING_MAX_BATCH_SIZE", "1")
+    with (
+        patch.object(gateway_app.registry, "resolve", return_value=tmp_path),
+        patch.object(gateway_app.registry, "get_backend", return_value="vllm"),
+        patch.object(gateway_app.registry, "validate_route"),
+        patch.object(gateway_app.registry, "get_tokenizer_async", AsyncMock()) as tokenizer,
+        patch.object(gateway_app, "call_triton_embeddings", AsyncMock()) as backend,
+    ):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=gateway_app.app), base_url="http://test",
+        ) as client:
+            response = await client.post("/v1/embeddings", json={"model": "embed", "input": ["one", "two"]})
+        assert response.status_code == 400
+        tokenizer.assert_not_awaited()
+        backend.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_dense_client_disconnect_drains_batch(tmp_path):
+    started = asyncio.Event()
+    drained = asyncio.Event()
+
+    async def infer(*args, **kwargs):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            drained.set()
+
+    async def receive():
+        await started.wait()
+        return {"type": "http.disconnect"}
+
+    with (
+        patch.object(gateway_app.registry, "resolve", return_value=tmp_path),
+        patch.object(gateway_app.registry, "get_backend", return_value="python"),
+        patch.object(gateway_app.registry, "validate_route"),
+        patch.object(gateway_app, "call_triton_embeddings", infer),
+    ):
+        with pytest.raises(HTTPException) as disconnected:
+            await asyncio.wait_for(gateway_app.create_embeddings(
+                EmbeddingsRequest(model="embed", input="one"), http_request=SimpleNamespace(receive=receive),
+            ), 1)
+    assert disconnected.value.status_code == 499
+    assert drained.is_set()
 
 
 @pytest.mark.anyio

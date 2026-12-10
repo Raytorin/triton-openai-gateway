@@ -382,7 +382,10 @@ sync_model_symlink() {
   model_name="$(resolve_model_name "${target_dir}")" || return 0
   [[ -n "${model_name}" && "${model_name}" != "." && "${model_name}" != ".." && "${model_name}" != */* ]] || return 0
 
-  mkdir -p "${MODELS_ACTIVE_DIR}"
+  if ! mkdir -p "${MODELS_ACTIVE_DIR}"; then
+    echo "$(date '+%F %T') Failed to prepare the active registry for ${target_dir}" >&2
+    return 0
+  fi
   link_path="${MODELS_ACTIVE_DIR}/${model_name}"
 
   if [[ -L "${link_path}" ]]; then
@@ -400,7 +403,10 @@ sync_model_symlink() {
     return 0
   fi
 
-  ln -sfnT "${target_dir}" "${link_path}"
+  if ! ln -sfnT "${target_dir}" "${link_path}"; then
+    echo "$(date '+%F %T') Failed to publish model link for ${target_dir}" >&2
+    return 0
+  fi
   published_targets["${link_path}"]="$(readlink -m -- "${target_dir}")"
   if [[ -n "${existing_target}" ]]; then
     cleanup_unlinked_target "${existing_target}" || true
@@ -417,7 +423,10 @@ cleanup_stale_symlinks() {
   while IFS= read -r link_path; do
     target_path="$(readlink -m "${link_path}" 2>/dev/null || true)"
     if [[ -z "${target_path}" || ! -e "${target_path}" ]]; then
-      rm -f "${link_path}"
+      if ! rm -f "${link_path}"; then
+        echo "$(date '+%F %T') failed to remove stale symlink ${link_path}" >&2
+        continue
+      fi
       echo "$(date '+%F %T') removed stale symlink ${link_path}"
       if [[ -n "${target_path}" ]]; then
         cleanup_unlinked_target "${target_path}" || true

@@ -193,6 +193,11 @@ example is [`examples/gateway.vllm-multimodal.json`](../examples/gateway.vllm-mu
       "max_inflight": 4,
       "max_queue": 16,
       "queue_timeout_seconds": 30
+    },
+    "engine": {
+      "max_inflight": 64,
+      "max_queue": 256,
+      "queue_timeout_seconds": 30
     }
   },
   "vllm_multimodal": {
@@ -202,6 +207,8 @@ example is [`examples/gateway.vllm-multimodal.json`](../examples/gateway.vllm-mu
     "pdf_chunk_pages": 2,
     "video_fps": 1.0,
     "video_max_frames": 32,
+    "video_audio_transcription": false,
+    "audio_asr_profile": "",
     "audio_asr_model": "",
     "audio_max_seconds": 600
   }
@@ -212,12 +219,12 @@ Important groups:
 
 | Group | Purpose |
 | --- | --- |
-| `admission` | Per-model route concurrency, queue size, and timeout |
+| `admission` | Per-model route and shared Triton inference concurrency, queue size, and timeout |
 | `media_history_*` | How prior media and text history are retained |
 | `pdf_*` | PDF extraction mode, rendering, chunking, and reduce limits |
 | `pdf_rag` | Optional embedding model and retrieval parameters |
 | `video_*` | Sampling FPS, frame count, pixel budget, and chunk size |
-| `audio_*` | Local ASR model, device, chunk overlap, and decoded audio duration limit |
+| `audio_*` | Triton ASR profile, local ASR settings, and decoded audio duration limits |
 | `max_remote_media_bytes` | Download limit for remote content |
 | `context_compression` | Context overflow, rolling-summary, and fallback policy |
 | `rerank` | Execution limits, post-score strategies, and optional SQLite source |
@@ -235,11 +242,33 @@ For native MP4 video in Chat, Gateway can reserve context based on the sampled
 frames when it can verify the video processor settings. It uses the configured
 frame and pixel limits as a fallback.
 
-For Chat requests that use local ASR, `vllm_multimodal.audio_max_seconds` limits
-the total decoded duration across all audio attachments. The default is 600 seconds.
+For Chat Completions, `vllm_multimodal.audio_asr_profile` selects a
+`triton_asr` alias from `GATEWAY_AUDIO_TRANSCRIPTION_MODELS`. For the chat model
+that sets this option, the profile takes precedence over `audio_asr_model` and
+its local ASR settings. The gateway decodes each attachment to PCM, sends
+it to Triton over gRPC, and replaces the audio part with the transcript in the
+same message position. The other content parts stay in place. An empty
+transcript is marked as no speech recognized. Chat completion and SSE start
+after transcription. An unknown alias or a profile with a different backend
+returns HTTP 503 on audio requests. [GigaAM setup](../examples/gigaam-multilingual-v2/README.md#chat-completions)
+
+To analyze video and speech from one Chat Completions attachment, set
+`vllm_multimodal.video_audio_transcription` to `true` together with
+`audio_asr_profile`. Send one `video_url` in MP4, MOV, WebM, or MKV in the
+latest user message. The Gateway transcribes the first audio track and adds
+its text next to the video. Videos without an audio track go through the
+usual video processing. The setting defaults to `false`.
+
+For Chat requests that transcribe attachments before generation,
+`vllm_multimodal.audio_max_seconds` limits
+the total decoded duration across video audio tracks and separate audio
+attachments. The default is 600 seconds.
 `VLLM_MEDIA_AUDIO_MAX_SECONDS` overrides the model setting. Both are capped by
-`VLLM_MULTIMODAL_MAX_AUDIO_SECONDS`. Requests above the limit receive HTTP 413
-before inference.
+`VLLM_MULTIMODAL_MAX_AUDIO_SECONDS`. The Triton profile's
+`max_duration_seconds` limits each separate audio attachment. Longer video
+tracks are transcribed in consecutive clips within that limit. A request
+that exceeds its applicable limit returns HTTP 413 before inference. The
+video ASR calls share a `REQUEST_TIMEOUT_SECONDS` deadline before generation.
 
 ### Hybrid And Sparse Embeddings
 
@@ -574,10 +603,12 @@ set the corresponding environment variables.
 | --- | --- | --- |
 | `TRITON_BASE_URL` | `http://127.0.0.1:8000` | Triton HTTP endpoint |
 | `TRITON_GRPC_URL` | `127.0.0.1:8001` | Triton gRPC endpoint |
+| `GATEWAY_REQUIRED_MODELS` | `[]` | JSON array of Triton model names required by `/ready`. Helm `readinessProbe.requiredModels` |
 | `WATCHER_MODEL_DIR` | unset | Explicit local directory containing Triton's temporary `folder*` checkouts |
 | `TMP_ROOT` | unset | Backward-compatible watcher root alias |
 | `TMPDIR` | system value | Triton temporary directory and automatic watcher fallback |
 | `MODELS_ACTIVE_DIR` | `<watcher-root>/models-active` | Stable active-model links |
+| `WATCHER_RESTART_DELAY_SECONDS` | `2` | Delay before restarting a failed watcher, from 1 to 60 seconds |
 | `WATCHER_CLEANUP_GRACE_SECONDS` | `300` | Unchanged-file grace period before collecting retired local copies |
 | `WATCHER_CLEANUP_INTERVAL_SECONDS` | `30` | Minimum interval between cleanup attempts for one copy |
 | `WATCHER_PROC_ROOT` | `/proc` | Process inventory mount used to protect in-use copies; use a complete container inventory |
@@ -585,7 +616,9 @@ set the corresponding environment variables.
 | `REQUEST_TIMEOUT_SECONDS` | `600` | Maximum duration of a generation call to Triton. Also the existing upstream transport timeout for calls other than generation. Helm `gateway.requestTimeoutSeconds` |
 | `GATEWAY_GENERATION_FIRST_TOKEN_TIMEOUT_SECONDS` | `120` | Maximum wait for the first generated token, including Triton queueing and prefill. Helm `gateway.generationFirstTokenTimeoutSeconds` |
 | `GATEWAY_GENERATION_IDLE_TIMEOUT_SECONDS` | `60` | Maximum pause after the first generated token. New tokens reset this timer. Helm `gateway.generationIdleTimeoutSeconds` |
+| `GATEWAY_STREAM_SEND_TIMEOUT_SECONDS` | `60` | Maximum time spent on a single SSE write to the client. Gateway closes a stalled stream and releases its resources. Helm `gateway.streamSendTimeoutSeconds` |
 | `GATEWAY_MAX_REQUEST_BODY_BYTES` | `268435456` | Maximum HTTP request body |
+| `VLLM_MULTIMODAL_MAX_REQUEST_BYTES` | `805306368` | Total encoded media bytes sent to Triton. Gateway checks the budget during native media preparation |
 | `TOKENIZER_PRELOAD` | `true` | Preload active tokenizers at startup |
 | `TOKENIZER_TRUST_REMOTE_CODE` | `true` | Allow model tokenizer remote code |
 
@@ -596,6 +629,17 @@ The first-token and idle limits apply when the backend reports generation
 progress. The idle limit excludes time spent delivering buffered output to the
 client. A backend that returns only a completed result uses the total limit.
 
+Set `generation.stream_framing` in the model's `gateway.json` to `delta` or
+`cumulative` for backends that expose either format. The bundled and stock vLLM
+paths default to deltas regardless of whether generation metadata is available.
+DeepSeek uses its dedicated delta protocol. The Python chat path buffers results.
+
+For Chat Completions and Responses, set `generation.includes_prompt` to
+`true` only when the backend prepends the full input prompt to its output.
+The default is `false`, which preserves generated text even if it starts with
+the same words as the prompt. The echo setting is independent of stream framing.
+For a custom streaming backend, declare its framing explicitly as well.
+
 ### Gateway Watchdog
 
 A background supervisor probes the local `/health` endpoint, which does not call
@@ -603,8 +647,10 @@ Triton. After three consecutive failures it sends SIGTERM to Uvicorn, waits up t
 10 seconds, uses SIGKILL if necessary, and starts a new process. A crashed process
 is restarted without waiting for three probes. Startup allows 60 seconds until
 the first successful response; a single failed probe does not trigger a restart.
-When previously live Triton stops responding, the supervisor stops the gateway
-and exits so container shutdown can finish. Restarting interrupts in-flight gateway requests.
+Gateway stays running during Triton HTTP probe failures. Readiness reflects
+Triton's availability while the supervisor follows the Triton process. When
+that process exits, the supervisor stops Gateway and exits. A Gateway restart
+interrupts its in-flight requests.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -620,6 +666,39 @@ Use `triton-gateway status` and `triton-gateway restart` inside the container to
 inspect or restart only the gateway. See [gateway process control](operations.md#gateway-status-and-restart)
 for deadlines and exit codes.
 
+### Shared Triton Admission
+
+Each Gateway process limits concurrent inference calls to the same Triton model
+across routes and transports. This includes individual embedding and pooling items,
+auxiliary inference, and aliases that send calls to the same Triton model.
+Each outgoing inference RPC occupies one slot through transport cleanup.
+The engine queue has its own timeout before upstream generation deadlines start.
+An overloaded engine returns a rate-limit error. Chat streams that have already
+sent their headers report the error in SSE.
+
+| Environment variable | Default | Helm `gateway.admission` key |
+| --- | ---: | --- |
+| `GATEWAY_ENGINE_MAX_INFLIGHT_REQUESTS` | `64` | `engineMaxInflight` |
+| `GATEWAY_ENGINE_MAX_QUEUE_SIZE` | `256` | `engineMaxQueue` |
+| `GATEWAY_ENGINE_QUEUE_TIMEOUT_SECONDS` | `30` | `engineQueueTimeoutSeconds` |
+| `GATEWAY_ENGINE_MAX_INFLIGHT_TOKENS` | unset | `engineMaxInflightTokens` |
+| `GATEWAY_ENGINE_MAX_QUEUE_TOKENS` | unset | `engineMaxQueueTokens` |
+| `GATEWAY_ENGINE_MAX_INFLIGHT_MEDIA_BYTES` | unset | `engineMaxInflightMediaBytes` |
+| `GATEWAY_ENGINE_MAX_QUEUE_MEDIA_BYTES` | unset | `engineMaxQueueMediaBytes` |
+
+Use `admission.engine` in the Triton model's `gateway.json` to override its
+defaults. Set `max_queue` to `0` for immediate rejection when all slots are busy.
+Admission metrics identify the shared limit with `scope="engine"`.
+
+Set `max_inflight_tokens`, `max_queue_tokens`, `max_inflight_media_bytes` and
+`max_queue_media_bytes` in `admission.engine` to override the optional workload
+budgets. Chat reserves prepared prompt tokens, estimated media positions and
+the effective output cap. Embeddings use token IDs when available. For raw
+text, Gateway estimates tokens by UTF-8 size. The media budget counts encoded
+attachment data or the PCM size for native ASR. A call larger than the configured
+in-flight budget returns HTTP 413. A full engine queue returns HTTP 429.
+`triton_gateway_engine_admission_work` shows amounts by unit and state.
+
 ### CPU Preparation
 
 Chat and Responses render templates, tokenize prompts, fit context, and count
@@ -630,6 +709,9 @@ at a time in the pool, without a second traversal by FastAPI on the event loop.
 `GATEWAY_EMBEDDING_MAX_CONCURRENCY` (default `8`) bounds both inference calls and
 worker tasks within each embedding request. A failed or cancelled batch drains
 its outstanding backend calls before releasing admission capacity.
+`GATEWAY_EMBEDDING_MAX_BATCH_SIZE` (default `256`, Helm
+`gateway.embeddingMaxBatchSize`) bounds the number of dense inputs before
+tokenization. Hybrid embeddings and Pooling use their own model limits.
 
 Tokenizer loading is shared by concurrent requests for the same model. Loading
 another model does not hold a registry-wide cache lock. Cold loading can still

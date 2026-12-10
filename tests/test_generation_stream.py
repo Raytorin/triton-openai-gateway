@@ -1,10 +1,15 @@
 # SPDX-FileCopyrightText: 2026 Raytorin
 # SPDX-License-Identifier: Apache-2.0
+import asyncio
 import json
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
-from gateway.generation_types import generation_stream, chat_events, ManagedStreamingResponse
+from starlette.requests import ClientDisconnect
+
+from gateway.generation_types import (
+    GenerationEvent, GenerationStream, ManagedStreamingResponse, chat_events, generation_stream,
+)
 
 
 class GenerationStreamTests(unittest.IsolatedAsyncioTestCase):
@@ -38,6 +43,34 @@ class GenerationStreamTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await response({"type": "http", "asgi": {"spec_version": "2.4"}}, AsyncMock(), send)
         stream.lease.release.assert_awaited_once()
+
+    async def test_slow_downstream_send_closes_source_and_releases_once(self):
+        for spec_version in ("2.3", "2.4"):
+            with self.subTest(spec_version=spec_version):
+                closed = []
+
+                async def backend():
+                    try:
+                        yield GenerationEvent("x", 1, "test", {"content": "hello"})
+                    finally:
+                        closed.append(True)
+
+                async def send(message):
+                    if message["type"] == "http.response.body":
+                        await asyncio.sleep(0.15)
+                        self.fail("Downstream write exceeded its configured deadline")
+
+                async def receive():
+                    await asyncio.Future()
+
+                stream = GenerationStream(backend(), {}, AsyncMock())
+                response = ManagedStreamingResponse(chat_events(stream), close=stream.aclose)
+                scope = {"type": "http", "asgi": {"spec_version": spec_version}}
+                with patch("gateway.generation_types.STREAM_SEND_TIMEOUT_SECONDS", 0.03, create=True):
+                    with self.assertRaises(TimeoutError if spec_version == "2.3" else ClientDisconnect):
+                        await response(scope, receive, send)
+                self.assertEqual(closed, [True])
+                stream.lease.release.assert_awaited_once()
 
     async def test_responses_disconnect_closes_backend_and_releases_once(self):
         from gateway.generation_types import GenerationEvent, GenerationStream

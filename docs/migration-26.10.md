@@ -96,7 +96,9 @@ automatically select Ray.
 
 The [additive DeepSeek recipe](../docker/README.deepseek.md) keeps its separate
 Python 3.12 / vLLM `0.32.0+cu129` / Torch `2.13.0+cu129` / CUDA 12.9 environment.
-The classic upgrade does not remove or independently upgrade that engine.
+The [Unified recipe](../docker/README.unified.md) pairs the same native Triton
+release with a shared vLLM `0.34.0` / PyTorch `2.14.0+cu130` environment. Review
+any explicit `EXECUTION_ENV_PATH` in model configs during the switch.
 
 Compared with the previous pinned 26.09 image, the inspected NVIDIA fork also
 registers `DeepseekV41ForCausalLM` and contains native vision and UE8M0 loading

@@ -6,14 +6,17 @@ The DeepSeek aliases preserve its separate bootstrap/admission contract.
 """
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import sys
 
 
-ENV_ROOT = Path('/opt/envs/vllm032-cu129')
-CUDA_ROOT = Path('/opt/cuda/12.9')
+ENV_ROOT = Path('/opt/envs/vllm034-cu130')
+CUDA_ROOT = Path('/opt/cuda/13.0')
+CORE_LIBRARIES = ('/opt/tritonserver/lib', '/usr/local/cuda-13.4/targets/x86_64-linux/lib')
+DRIVER_LIBRARIES = ('/usr/local/nvidia/lib', '/usr/local/nvidia/lib64')
 CACHE_NAMES = {
     'XDG_CACHE_HOME': 'xdg', 'VLLM_CACHE_ROOT': 'vllm', 'TORCH_HOME': 'torch',
     'TORCHINDUCTOR_CACHE_DIR': 'inductor', 'TORCH_EXTENSIONS_DIR': 'torch-extensions',
@@ -51,7 +54,7 @@ def native_library_paths(root, cuda):
     for path in paths:
         if not (_within(path, root) or _within(path, cuda)):
             raise RuntimeError(f'Native library directory resolves outside runtime: {path}')
-    return paths + [Path('/usr/local/nvidia/lib'), Path('/usr/local/nvidia/lib64')]
+    return paths + list(map(Path, DRIVER_LIBRARIES))
 
 
 def prepare_environment(root=ENV_ROOT, cuda=CUDA_ROOT, *, stub=False):
@@ -94,7 +97,7 @@ def prepare_environment(root=ENV_ROOT, cuda=CUDA_ROOT, *, stub=False):
     if not re.fullmatch(r'(?:sm[0-9]{2,3}[af]?|cpu|unqualified)', arch):
         raise RuntimeError(f'Invalid runtime cache architecture: {arch}')
     cache_base = Path(environment.get('TRITON_RUNTIME_CACHE_DIR', environment.get(
-        'DEEPSEEK_CACHE_DIR', '/tmp/triton-runtime-cache/vllm032-cu129'))).resolve()
+        'DEEPSEEK_CACHE_DIR', f'/tmp/triton-runtime-cache/{root.name}'))).resolve()
     if _within(cache_base, root) or _within(cache_base, cuda):
         raise RuntimeError('Mutable caches must be outside immutable environment/toolkit')
     namespace = cache_base / arch
@@ -114,27 +117,47 @@ def prepare_environment(root=ENV_ROOT, cuda=CUDA_ROOT, *, stub=False):
     return environment
 
 
-def execute(command, root=ENV_ROOT, cuda=CUDA_ROOT, *, stub=False):
+def execute(command, root=ENV_ROOT, cuda=CUDA_ROOT, *, core=False):
     if not command or not Path(command[0]).is_absolute():
         raise ValueError('An absolute executable path is required')
-    os.execve(command[0], list(command), prepare_environment(root, cuda, stub=stub))
+    environment = prepare_environment(root, cuda)
+    if core:
+        # CUDA 13.0 and 13.4 use the same SONAME. The native server retains
+        # the dependencies from its own release instead of the engine's wheels.
+        environment['LD_LIBRARY_PATH'] = os.pathsep.join((*CORE_LIBRARIES, *DRIVER_LIBRARIES))
+    os.execve(command[0], list(command), environment)
 
 
 def stock_stub():
-    native = Path(__file__).resolve().parent.parent / 'backends/python/triton_python_backend_stub.native'
+    backends = Path(__file__).resolve().parent.parent / 'backends'
+    native = backends / 'python/triton_python_backend_stub.native'
     if native.is_symlink():
         raise RuntimeError(f'Native stub must be a preserved ELF, not a symlink: {native}')
     with native.open('rb') as stream:
         if stream.read(4) != b'\x7fELF':
             raise RuntimeError(f'Native stub is not an ELF executable: {native}')
-    execute([str(native), *sys.argv[1:]], stub=True)
+    policy = json.loads((backends/'vllm_deepseek/core-native-libraries.json').read_text())
+    (entry,) = policy['libraries']
+    runtime = Path(entry['path'])
+    if (entry['soname'] != 'libcudart.so.13' or not runtime.is_absolute()
+            or runtime.resolve() != runtime or not runtime.name.startswith('libcudart.so.13.')):
+        raise RuntimeError('Invalid native stub CUDA runtime in pinned ABI policy')
+    with runtime.open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != entry['sha256']:
+            raise RuntimeError('Native stub CUDA runtime does not match pinned ABI policy')
+    environment = prepare_environment(stub=True)
+    # Resolve the single shared SONAME before the ELF starts. The embedded
+    # Python site hook clears this preload from future engine processes.
+    environment['LD_PRELOAD'] = str(runtime)
+    os.execve(native, [str(native), *sys.argv[1:]], environment)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
-        usage='%(prog)s [-h] [--root ROOT] [--cuda CUDA] --exec EXECUTABLE [ARG ...]')
+        usage='%(prog)s [-h] [--root ROOT] [--cuda CUDA] [--core] --exec EXECUTABLE [ARG ...]')
     parser.add_argument('--root', default=ENV_ROOT, type=Path)
     parser.add_argument('--cuda', default=CUDA_ROOT, type=Path)
+    parser.add_argument('--core', action='store_true', help='use the native Triton loader paths')
     arguments = sys.argv[1:]
     try:
         separator = arguments.index('--exec')
@@ -148,7 +171,7 @@ def main():
     command = arguments[separator+1:]
     if not command or not Path(command[0]).is_absolute():
         parser.error('--exec requires an absolute executable path')
-    execute(command, args.root, args.cuda)
+    execute(command, args.root, args.cuda, core=args.core)
 
 
 if __name__ == '__main__':

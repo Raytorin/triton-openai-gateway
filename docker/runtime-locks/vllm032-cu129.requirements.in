@@ -5,7 +5,9 @@ compressed-tensors==0.17.0
 xgrammar==0.2.8
 # Shared backend imports media modules at import time, though facade rejects media.
 av
-pymupdf
+pymupdf==2.2
+pymupdf-layout==2.2
+pymupdf4llm==2.2
 # The standalone gateway accepts multipart audio uploads.
 python-multipart==0.0.32
 

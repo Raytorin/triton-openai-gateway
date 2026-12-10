@@ -22,9 +22,20 @@ if [[ "${UVICORN_ACCESS_LOG:-false}" != "true" ]]; then
     uvicorn_args+=(--no-access-log)
 fi
 
-# This hook is sourced before the NVIDIA entrypoint execs Triton. Keep the
-# supervisor in a child shell so it does not block startup or replace PID 1.
+gateway_process_start() {
+    local pid=$1 record
+    local -a fields
+    [[ -r "/proc/${pid}/stat" ]] || return 1
+    record=$(<"/proc/${pid}/stat") || return 1
+    IFS=' ' read -r -a fields <<< "${record##*) }"
+    [[ "${fields[0]:-Z}" != Z && "${fields[0]:-X}" != X ]] || return 1
+    [[ "${fields[19]:-}" =~ ^[0-9]+$ ]] || return 1
+    printf '%s' "${fields[19]}"
+}
+
 gateway_supervise() (
+    owner_pid=$1
+    owner_start=$2
     gateway_pid=""
     gateway_start=""
     supervisor_pid=${BASHPID}
@@ -119,16 +130,7 @@ PY
         exit 1
     fi
 
-    process_start() {
-        local pid=$1 record
-        local -a fields
-        [[ -r "/proc/${pid}/stat" ]] || return 1
-        record=$(<"/proc/${pid}/stat")
-        read -r -a fields <<< "${record##*) }"
-        [[ "${fields[0]:-Z}" != Z && "${fields[0]:-X}" != X ]] || return 1
-        printf '%s' "${fields[19]:-}"
-    }
-    supervisor_start=$(process_start "${supervisor_pid}")
+    supervisor_start=$(gateway_process_start "${supervisor_pid}")
 
     publish_state() {
         {
@@ -142,7 +144,14 @@ PY
 
     gateway_alive() {
         [[ -n "${gateway_pid}" && -n "${gateway_start}" ]] &&
-            [[ "$(process_start "${gateway_pid}" || true)" == "${gateway_start}" ]]
+            [[ "$(gateway_process_start "${gateway_pid}" || true)" == "${gateway_start}" ]]
+    }
+
+    require_owner() {
+        if [[ -z "${owner_start}" || "$(gateway_process_start "${owner_pid}" || true)" != "${owner_start}" ]]; then
+            echo "$(date '+%F %T') Triton owner process exited; stopping gateway supervisor"
+            exit 0
+        fi
     }
 
     check_request() {
@@ -196,6 +205,7 @@ PY
     trap 'exit 0' TERM INT
 
     start_gateway() {
+        require_owner
         # The child must not retain either supervisor/control lock after our exit.
         (
             trap - EXIT TERM INT
@@ -203,7 +213,7 @@ PY
             exec uvicorn "${uvicorn_args[@]}"
         ) 8>&- 9>&- &
         gateway_pid=$!
-        gateway_start=$(process_start "${gateway_pid}" || true)
+        gateway_start=$(gateway_process_start "${gateway_pid}" || true)
         generation=$((generation + 1))
         phase=starting
         started_at=${SECONDS}
@@ -213,27 +223,12 @@ PY
         echo "$(date '+%F %T') started Triton chat gateway on port ${GATEWAY_PORT} (pid=${gateway_pid})"
     }
 
-    triton_seen=false
-    triton_failures=0
     flock 8
     rm -f -- "${run_dir}/restart-request"
     flock -u 8
     start_gateway
     while true; do
-        if curl -fsS --max-time "${timeout}" "${TRITON_BASE_URL}/v2/health/live" >/dev/null 2>&1; then
-            triton_seen=true
-            triton_failures=0
-        elif [[ "${triton_seen}" == true ]]; then
-            triton_failures=$((triton_failures + 1))
-            if (( triton_failures >= threshold )); then
-                echo "$(date '+%F %T') Triton stopped responding; stopping gateway supervisor"
-                exit 0
-            fi
-            # Do not restart Uvicorn while Triton might be shutting down.
-            sleep "${interval}"
-            continue
-        fi
-
+        require_owner
         check_request
         restart_reason=""
         if [[ -n "${request_id}" ]] && (( generation <= request_base )); then
@@ -258,19 +253,19 @@ PY
             publish_state
             echo "$(date '+%F %T') restarting gateway: ${restart_reason} (pid=${gateway_pid})"
             stop_gateway
+            require_owner
             sleep "${restart_delay}"
-            # The next loop checks Triton before starting another process.
-            if [[ "${triton_seen}" == true ]] && ! curl -fsS --max-time "${timeout}" "${TRITON_BASE_URL}/v2/health/live" >/dev/null 2>&1; then
-                echo "$(date '+%F %T') Triton stopped during gateway restart; exiting supervisor"
-                exit 0
-            fi
             start_gateway
         fi
         sleep "${interval}"
     done
 )
 
-gateway_supervise &
+# The NVIDIA entrypoint sources this hook and then execs Triton. PID and start
+# time remain stable across exec, unlike HTTP liveness during startup or reload.
+gateway_owner_pid=${BASHPID}
+gateway_owner_start=$(gateway_process_start "${gateway_owner_pid}" || true)
+gateway_supervise "${gateway_owner_pid}" "${gateway_owner_start}" &
 gateway_supervisor_pid=$!
 echo "$(date '+%F %T') started gateway supervisor (pid=${gateway_supervisor_pid})"
 

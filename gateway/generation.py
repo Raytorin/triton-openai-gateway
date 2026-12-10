@@ -3,6 +3,7 @@
 
 from dataclasses import replace
 import asyncio
+from contextlib import contextmanager
 import logging
 import time
 import uuid
@@ -14,7 +15,8 @@ from .generation_metadata import GenerationOutput, metadata_of, log_completion
 from .caller_stop import resolve_caller_stop_finish, truncate_at_caller_stop
 from .cpu_work import run_cpu
 from .context_errors import ContextLengthExceeded
-from .admission import AdmissionController
+from .admission import AdmissionController, EngineWork
+from .engine_work import encoded_media_bytes, engine_work_scope, stream_with_engine_work
 from .context_compression import (
     ContextCompressionSettings,
     ContextPreparation,
@@ -33,7 +35,9 @@ from .generation_telemetry import (
 )
 from .metrics import CONTEXT_COMPRESSION_DURATION, CONTEXT_COMPRESSION_MESSAGES, CONTEXT_COMPRESSION_REQUESTS, CONTEXT_SUMMARY_CACHE, CONTEXT_SUMMARY_CALLS, CONTEXT_SUMMARY_TOKENS, MEDIA_PROCESSING
 from .multimodal import (
+    classify_media,
     extract_media_payloads,
+    media_payload_scope,
     focus_current_media_context,
     isolate_latest_media_turn,
     reclassify_media_content,
@@ -70,9 +74,11 @@ from .reasoning import (
     split_reasoning_output,
 )
 from .responses_media import validate_vision
-from .sanitizer import sanitize_generated_text, strip_prompt_echo
+from .output_contract import strip_declared_prompt_echo
+from .sanitizer import sanitize_generated_text, strip_prompt_echo, trim_completion_at_marker
 from .schemas import ChatCompletionRequest
 from .settings import LOG_PROMPT_PREVIEW, logger
+from .structured_output import validate_structured_output
 from .tool_contract import validate_tool_events, validate_tool_output, validate_tool_request
 from .tool_parsers import extract_tool_calls
 from .triton_client import call_triton, call_triton_multimodal, call_triton_native_multimodal, call_triton_python_chat, stream_python_chat_to_openai, stream_tool_aware_multimodal_response, stream_tool_aware_native_multimodal_response, stream_tool_aware_response, stream_triton_multimodal_to_openai, stream_triton_native_multimodal_to_openai, stream_triton_to_openai
@@ -85,6 +91,7 @@ from .vllm_media import (
     materialize_native_remote_media,
     prepare_vllm_media_conversation,
     requires_gateway_media_preprocessing,
+    transcribe_chat_audio,
 )
 
 
@@ -95,8 +102,25 @@ registry = ModelRegistry()
 admission = AdmissionController()
 
 
+@contextmanager
+def _observe_media_processing(model: str, kind: str):
+    started_at = time.monotonic()
+    try:
+        yield
+    except VllmMediaProcessingError as exc:
+        MEDIA_PROCESSING.labels(model, kind, "error").observe(time.monotonic() - started_at)
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    else:
+        MEDIA_PROCESSING.labels(model, kind, "success").observe(time.monotonic() - started_at)
+
+
 async def generate(request: ChatCompletionRequest, *, context_mode: str | None = None) -> GenerationResult | GenerationStream:
     """Execute one generation with a single admission lease for either API."""
+    with media_payload_scope():
+        return await _generate_admitted(request, context_mode=context_mode)
+
+
+async def _generate_admitted(request: ChatCompletionRequest, *, context_mode: str | None):
     set_request_model(request.model)
     tool_controls = (request.tools, request.tool_choice, request.parallel_tool_calls)
     tool_policy = (
@@ -107,8 +131,12 @@ async def generate(request: ChatCompletionRequest, *, context_mode: str | None =
         raise HTTPException(400, "Required function calls cannot be combined with structured output")
     model_path = registry.resolve(request.model)
     registry.validate_route(request.model, "chat", model_path)
-    conversation = reclassify_media_content(build_conversation(request.messages))
-    route = "media" if extract_media_payloads(conversation).has_any else "chat"
+    conversation = build_conversation(request.messages)
+    if any(isinstance(message.get("content"), list) for message in conversation):
+        conversation, input_media = await run_cpu(classify_media, conversation)
+    else:
+        conversation, input_media = classify_media(conversation)
+    route = "media" if input_media.has_any else "chat"
     registry.validate_route(request.model, route, model_path)
     if registry.get_backend(request.model) == "vllm_deepseek":
         from .deepseek import validate_request
@@ -117,19 +145,19 @@ async def generate(request: ChatCompletionRequest, *, context_mode: str | None =
         # Opt-in and modality admission apply to the input as supplied. The
         # per-prompt image count applies only after history/context selection.
         vision_policy = load_vision_policy(model_path)
-        validate_media(vision_policy, extract_media_payloads(conversation), check_image_limit=False)
+        validate_media(vision_policy, input_media, check_image_limit=False)
         # Context fitting cannot discard the active user/tool turn. Reject an
         # inevitable overflow before any auxiliary summary inference is spent.
         active_conversation, _ = scope_media_history(conversation, keep_active_tool_media=True)
         validate_media(vision_policy, extract_media_payloads(active_conversation))
     lease = await admission.acquire(route, request.model, model_path)
-    configure_generation_telemetry(
-        route=route, model=request.model,
-        backend=registry.get_backend(request.model) or "unknown",
-    )
-    if telemetry := get_generation_telemetry():
-        telemetry.admitted(lease.wait_seconds)
     try:
+        configure_generation_telemetry(
+            route=route, model=request.model,
+            backend=registry.get_backend(request.model) or "unknown",
+        )
+        if telemetry := get_generation_telemetry():
+            telemetry.admitted(lease.wait_seconds)
         result = await _generate(request, context_mode=context_mode)
         if isinstance(result, GenerationStream):
             result.events = validate_tool_events(result.events, tool_policy)
@@ -517,7 +545,20 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
         )
     conversation = strip_gateway_metadata(conversation)
 
-    prepare_media = requires_gateway_media_preprocessing(backend, request_media, media_settings)
+    can_use_triton_asr = backend in {"vllm", "vllm_multimodal"}
+    video_message = None
+    if can_use_triton_asr and media_settings.video_audio_transcription and request_media.videos:
+        latest_user = next((message for message in reversed(conversation) if message.get("role") == "user"), None)
+        if latest_user is not None and extract_media_payloads([latest_user]).videos:
+            video_message = latest_user
+    use_triton_asr = can_use_triton_asr and (
+        bool(request_media.audios and media_settings.audio_asr_profile) or video_message is not None
+    )
+    media_for_preprocessing = (
+        replace(request_media, audios=[], order=[kind for kind in request_media.order if kind != "audio"])
+        if use_triton_asr else request_media
+    )
+    prepare_media = requires_gateway_media_preprocessing(backend, media_for_preprocessing, media_settings)
     check_vision_policy = context_mode is None or backend == "vllm_deepseek"
     if check_vision_policy and request_media.images:
         # Check the current turn before rendering and any images about to be
@@ -527,12 +568,20 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
             validate_vision(model_path)
             check_vision_policy = False
 
+    visual_instructions = conversation if video_message is not None else None
+    if use_triton_asr:
+        with _observe_media_processing(request.model, "audio"):
+            conversation = await transcribe_chat_audio(
+                conversation, model_path, request_media, media_settings, video_message=video_message,
+            )
+        if video_message is not None:
+            media_for_preprocessing = await run_cpu(extract_media_payloads, conversation)
+
     if prepare_media:
         media_kind = "pdf" if request_media.pdfs else (
             "video" if request_media.videos else "audio"
         )
-        media_started_at = time.monotonic()
-        try:
+        with _observe_media_processing(request.model, media_kind):
             pdf_embedding = None
             if media_settings.pdf_embedding_model and request_media.pdfs:
                 embedding_backend = registry.get_backend(
@@ -560,19 +609,11 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
                 model_path,
                 media_tokenizer,
                 conversation,
-                request_media,
+                media_for_preprocessing,
                 sampling_parameters,
                 settings=media_settings,
                 pdf_embedding=pdf_embedding,
-            )
-        except VllmMediaProcessingError as exc:
-            MEDIA_PROCESSING.labels(request.model, media_kind, "error").observe(
-                time.monotonic() - media_started_at
-            )
-            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-        else:
-            MEDIA_PROCESSING.labels(request.model, media_kind, "success").observe(
-                time.monotonic() - media_started_at
+                instruction_conversation=visual_instructions,
             )
 
     conversation = add_system_instruction(
@@ -696,13 +737,13 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
         validate_media(tokenizer._deepseek_vision_policy, media)
     if check_vision_policy and media.images:
         validate_vision(model_path)
-    if video_plans:
-        try:
+    try:
+        if video_plans:
             media = apply_video_context_plans(media, video_plans)
-        except VllmMediaProcessingError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-    if backend in {"vllm_multimodal", "vllm_deepseek"} and media.has_any:
-        media = await materialize_native_remote_media(model_path, media)
+        if backend in {"vllm_multimodal", "vllm_deepseek"} and media.has_any:
+            media = await materialize_native_remote_media(model_path, media)
+    except VllmMediaProcessingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     if backend == "vllm_multimodal" and media.has_any:
         media = replace(
             media,
@@ -862,18 +903,32 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
         reserved_media_tokens=reserved_media_tokens,
     )
 
+    if request.stream and backend in {"vllm_deepseek", "python"} and limits.stream_framing == "cumulative":
+        raise HTTPException(500, "Cumulative stream framing is unavailable for this generation backend")
+
+    work = EngineWork(prompt_tokens + reserved_media_tokens + budget.effective, encoded_media_bytes(media))
+    echo_options = {"includes_prompt": True} if limits.includes_prompt else {}
+
+    def weighted_stream(source, **options):
+        return generation_stream(stream_with_engine_work(source, request.model, work), **options)
+
     if backend == "vllm_deepseek":
         from .deepseek import generate as generate_deepseek
-        return await generate_deepseek(request, tokenizer, prompt, sampling_parameters,
-            reasoning_settings, tools,
-            media=media if media.has_any else None,
-            headers=_chat_stream_headers(reasoning_settings, context_preparation, budget),
-            extensions={"reasoning_status": reasoning_settings.response_status(),
-                        "context_status": context_preparation.response_status()})
+        with engine_work_scope(request.model, work):
+            result = await generate_deepseek(request, tokenizer, prompt, sampling_parameters,
+                reasoning_settings, tools,
+                media=media if media.has_any else None,
+                **echo_options,
+                headers=_chat_stream_headers(reasoning_settings, context_preparation, budget),
+                extensions={"reasoning_status": reasoning_settings.response_status(),
+                            "context_status": context_preparation.response_status()})
+        if isinstance(result, GenerationStream):
+            result.events = stream_with_engine_work(result.events, request.model, work)
+        return result
 
     if request.stream:
         if backend == "python":
-            return generation_stream(
+            return weighted_stream(
                 stream_python_chat_to_openai(
                     request,
                     tokenizer,
@@ -883,6 +938,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
                     tools,
                     tool_parser,
                     reasoning_settings,
+                    **echo_options,
                 ),
                 media_type="text/event-stream",
                 headers=_chat_stream_headers(
@@ -892,9 +948,10 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
                 ),
             )
 
+        stream_framing = limits.stream_framing or ("delta" if is_vllm_backend or tools else "legacy")
         if backend == "vllm_multimodal" and media.has_any:
             if tools:
-                return generation_stream(
+                return weighted_stream(
                     stream_tool_aware_native_multimodal_response(
                         request,
                         tokenizer,
@@ -904,6 +961,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
                         tools,
                         tool_parser,
                         reasoning_settings,
+                        stream_framing=stream_framing, **echo_options,
                     ),
                     media_type="text/event-stream",
                     headers=_chat_stream_headers(
@@ -913,7 +971,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
                     ),
                 )
 
-            return generation_stream(
+            return weighted_stream(
                 stream_triton_native_multimodal_to_openai(
                     request,
                     tokenizer,
@@ -921,6 +979,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
                     sampling_parameters,
                     media,
                     reasoning_settings,
+                    stream_framing=stream_framing, **echo_options,
                 ),
                 media_type="text/event-stream",
                 headers=_chat_stream_headers(
@@ -931,7 +990,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
             )
 
         if tools and is_vllm_backend:
-            return generation_stream(
+            return weighted_stream(
                 stream_tool_aware_multimodal_response(
                     request,
                     tokenizer,
@@ -941,6 +1000,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
                     tools,
                     tool_parser,
                     reasoning_settings=reasoning_settings,
+                    stream_framing=stream_framing, **echo_options,
                 ),
                 media_type="text/event-stream",
                 headers=_chat_stream_headers(
@@ -951,7 +1011,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
             )
 
         if tools:
-            return generation_stream(
+            return weighted_stream(
                 stream_tool_aware_response(
                     request,
                     tokenizer,
@@ -960,6 +1020,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
                     tools,
                     tool_parser,
                     reasoning_settings,
+                    stream_framing=stream_framing, **echo_options,
                 ),
                 media_type="text/event-stream",
                 headers=_chat_stream_headers(
@@ -970,7 +1031,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
             )
 
         if is_vllm_backend:
-            return generation_stream(
+            return weighted_stream(
                 stream_triton_multimodal_to_openai(
                     request,
                     tokenizer,
@@ -978,6 +1039,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
                     sampling_parameters,
                     images,
                     reasoning_settings=reasoning_settings,
+                    stream_framing=stream_framing, **echo_options,
                 ),
                 media_type="text/event-stream",
                 headers=_chat_stream_headers(
@@ -987,13 +1049,14 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
                 ),
             )
 
-        return generation_stream(
+        return weighted_stream(
             stream_triton_to_openai(
                 request,
                 tokenizer,
                 prompt,
                 sampling_parameters,
                 reasoning_settings,
+                stream_framing=stream_framing, **echo_options,
             ),
             media_type="text/event-stream",
             headers=_chat_stream_headers(
@@ -1003,31 +1066,34 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
             ),
         )
 
-    if backend == "python":
-        generated_text = await call_triton_python_chat(
-            request.model,
-            prompt,
-            conversation,
-            sampling_parameters,
-        )
-    elif backend == "vllm_multimodal" and media.has_any:
-        generated_text = await call_triton_native_multimodal(
-            request.model,
-            prompt,
-            sampling_parameters,
-            media,
-        )
-    elif is_vllm_backend or images:
-        generated_text = await call_triton_multimodal(
-            request.model,
-            prompt,
-            sampling_parameters,
-            images,
-        )
-    else:
-        generated_text = await call_triton(request.model, prompt, sampling_parameters)
+    with engine_work_scope(request.model, work):
+        if backend == "python":
+            generated_text = await call_triton_python_chat(
+                request.model,
+                prompt,
+                conversation,
+                sampling_parameters,
+            )
+        elif backend == "vllm_multimodal" and media.has_any:
+            generated_text = await call_triton_native_multimodal(
+                request.model,
+                prompt,
+                sampling_parameters,
+                media,
+            )
+        elif is_vllm_backend or images:
+            generated_text = await call_triton_multimodal(
+                request.model,
+                prompt,
+                sampling_parameters,
+                images,
+            )
+        else:
+            generated_text = await call_triton(request.model, prompt, sampling_parameters)
     engine_metadata = metadata_of(generated_text)
-    raw_generated_text = GenerationOutput(strip_prompt_echo(prompt, generated_text), engine_metadata)
+    if limits.includes_prompt:
+        generated_text = strip_declared_prompt_echo(generated_text, prompt)
+    raw_generated_text = GenerationOutput(generated_text, engine_metadata)
     log_completion(request.model, raw_generated_text, engine_metadata)
     if structured_response:
         reasoning_result = ReasoningResult("", raw_generated_text, False)
@@ -1037,7 +1103,7 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
         reasoning_result = await run_cpu(split_reasoning_output, raw_generated_text, reasoning_settings)
     generated_text, caller_stopped = await run_cpu(truncate_at_caller_stop, reasoning_result.content, request.stop)
     if not structured_response and not tools:
-        generated_text, _ = await run_cpu(sanitize_generated_text, generated_text)
+        generated_text, _ = await run_cpu(trim_completion_at_marker, generated_text)
     tool_calls, remaining_text = (
         await run_cpu(extract_tool_calls, generated_text, tools, tool_parser, sanitize_prose=True)
         if tools and not structured_response
@@ -1060,6 +1126,9 @@ async def _generate(request: ChatCompletionRequest, *, context_mode: str | None 
         token_limit_reached=completion_reached_token_limit(usage, sampling_parameters),
         tool_calls=bool(tool_calls),
         caller_stopped=caller_stopped,
+    )
+    await validate_structured_output(
+        request, remaining_text, finish_reason, metadata=engine_metadata, caller_stopped=caller_stopped,
     )
     log_chat_response_debug(
         request,

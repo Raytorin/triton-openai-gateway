@@ -6,7 +6,9 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
+import asyncio
 import json
+import logging
 import anyio
 from typing import Any
 
@@ -15,8 +17,11 @@ from fastapi.responses import StreamingResponse
 
 from .admission import AdmissionLease
 from .context_errors import ContextLengthExceeded
+from .generation_telemetry import get_generation_telemetry
 from .generation_timeouts import GenerationTimeout
+from .observability import log_event
 from .openai_errors import OpenAIHTTPError
+from .settings import STREAM_SEND_TIMEOUT_SECONDS, logger
 
 
 @dataclass
@@ -154,17 +159,32 @@ class ManagedStreamingResponse(StreamingResponse):
         self._close = close
 
     async def __call__(self, scope, receive, send):
+        async def send_with_deadline(message):
+            deadline = asyncio.timeout(STREAM_SEND_TIMEOUT_SECONDS)
+            try:
+                async with deadline:
+                    await send(message)
+            except TimeoutError:
+                if deadline.expired():
+                    if telemetry := get_generation_telemetry():
+                        telemetry.fail("downstream_send_timeout")
+                    log_event(logger, "stream.downstream_send_timeout", "Streaming response write timed out",
+                              level=logging.WARNING, timeout_seconds=STREAM_SEND_TIMEOUT_SECONDS)
+                # The client cannot receive an SSE error while write-blocked.
+                # Raising aborts the ASGI response without signaling success.
+                raise
+
         try:
-            await super().__call__(scope, receive, send)
+            await super().__call__(scope, receive, send_with_deadline)
         finally:
-            await self._close()
+            with anyio.CancelScope(shield=True):
+                await self._close()
 
 
 async def until_disconnected(operation, request=None):
     """Cancel preparation/inference even before response headers can be sent."""
     if request is None:
         return await operation
-    import asyncio
     async def watch():
         while True:
             message = await request.receive()

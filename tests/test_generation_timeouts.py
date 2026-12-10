@@ -167,10 +167,16 @@ async def test_http_heartbeats_do_not_reset_first_token_and_close_stream(monkeyp
 @pytest.mark.parametrize("close_error", [False, True])
 async def test_http_total_closes_upstream_during_downstream_backpressure(monkeypatch, caplog, close_error):
     generation_timeouts(monkeypatch, total=0.06)
+    monkeypatch.setenv("GATEWAY_ENGINE_MAX_INFLIGHT_REQUESTS", "1")
+    monkeypatch.setenv("GATEWAY_ENGINE_MAX_QUEUE_SIZE", "0")
     wire = FirstDeltaAndHeartbeats(close_error=close_error)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(
-        lambda request: httpx.Response(200, stream=wire)
-    )) as client:
+
+    def handler(request):
+        if request.url.path.endswith("/generate"):
+            return httpx.Response(200, json={"text_output": "next"})
+        return httpx.Response(200, stream=wire)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         with (
             patch.object(tc, "get_http_client", return_value=client),
             patch.object(tc, "_supports_generation_metadata", AsyncMock(return_value=False)),
@@ -179,9 +185,27 @@ async def test_http_total_closes_upstream_during_downstream_backpressure(monkeyp
                 assert await anext(stream) == "first"
                 await asyncio.sleep(0.10)
                 assert wire.closed
+                assert await tc.call_triton("model", "input", {}) == "next"
                 assert any(getattr(record, "reason", None) == "request_timeout" for record in caplog.records)
                 with pytest.raises(HTTPException) as raised:
                     await anext(stream)
+    assert raised.value.reason == "request_timeout"
+
+
+@run_async
+async def test_grpc_total_returns_engine_slot_while_consumer_is_paused(monkeypatch):
+    generation_timeouts(monkeypatch, total=0.06)
+    monkeypatch.setenv("GATEWAY_ENGINE_MAX_INFLIGHT_REQUESTS", "1")
+    monkeypatch.setenv("GATEWAY_ENGINE_MAX_QUEUE_SIZE", "0")
+    client = TimedGrpcClient([(0, Result(b"first"))])
+    with patch.object(tc, "get_grpc_client", AsyncMock(return_value=client)):
+        async with aclosing(tc.stream_triton_text_deltas("model", "input", {})) as stream:
+            assert await anext(stream) == "first"
+            await asyncio.sleep(0.10)
+            async with tc.triton_engine_call("pooling", "model", "grpc"):
+                assert client.cancelled
+            with pytest.raises(HTTPException) as raised:
+                await anext(stream)
     assert raised.value.reason == "request_timeout"
 
 
