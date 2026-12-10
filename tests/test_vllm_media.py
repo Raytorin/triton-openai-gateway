@@ -77,6 +77,19 @@ class VllmMediaTests(unittest.TestCase):
         self.assertEqual(299, indices[-1])
         self.assertEqual(sorted(set(indices)), indices)
 
+    def test_video_audio_transcription_requires_a_model_profile_opt_in(self):
+        with tempfile.TemporaryDirectory() as directory:
+            model_path = Path(directory)
+            config = model_path / "gateway.json"
+            self.assertFalse(load_vllm_media_settings(model_path).video_audio_transcription)
+
+            config.write_text('{"vllm_multimodal":{"video_audio_transcription":true}}', encoding="utf-8")
+            self.assertTrue(load_vllm_media_settings(model_path).video_audio_transcription)
+
+            config.write_text('{"vllm_multimodal":{"video_audio_transcription":"true"}}', encoding="utf-8")
+            with self.assertRaisesRegex(VllmMediaProcessingError, "video_audio_transcription must be a boolean"):
+                load_vllm_media_settings(model_path)
+
     def test_model_image_limit_caps_pdf_and_video_chunks(self):
         with tempfile.TemporaryDirectory() as directory:
             model_path = Path(directory)

@@ -15,10 +15,11 @@ import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
+from .asr import AUDIO_SAMPLE_RATE, AudioDurationError, NoAudioStream, decode_audio
 from .audio_models import (
     AudioModelConfigurationError, TritonAudioTranscriptionModel, load_audio_transcription_models,
 )
@@ -41,15 +42,20 @@ from .media_preprocessing import (
     select_video_frame_indices,
 )
 from .generation_telemetry import visual_usage_scope
-from .multimodal import MediaPayload, MediaPayloads, encode_media_payload
+from .generation_timeouts import GenerationTimeout
+from .multimodal import MediaPayload, MediaPayloads, encode_media_payload, extract_media_payloads
 from .observability import log_event
 from .metrics import PDF_EMBEDDING_CACHE
-from .settings import logger
+from .settings import REQUEST_TIMEOUT_SECONDS, logger
 from .triton_asr import transcribe_with_triton
+
+if TYPE_CHECKING:
+    from numpy import ndarray
 
 
 _pdf_embedding_cache: OrderedDict[str, tuple[float, ...]] = OrderedDict()
 _pdf_embedding_cache_lock = threading.Lock()
+_DEFAULT_NATIVE_MEDIA_BYTES = 256 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -139,7 +145,7 @@ def _materialize_native_media(model_path: Path, media: MediaPayloads) -> tuple[M
     settings = load_vllm_media_settings(model_path)
     max_item_bytes = min(
         settings.max_remote_media_bytes,
-        _positive_int(os.environ.get("VLLM_MULTIMODAL_MAX_MEDIA_BYTES"), 256 * 1024 * 1024),
+        _positive_int(os.environ.get("VLLM_MULTIMODAL_MAX_MEDIA_BYTES"), _DEFAULT_NATIVE_MEDIA_BYTES),
     )
     if settings.temp_dir is not None:
         settings.temp_dir.mkdir(parents=True, exist_ok=True)
@@ -195,8 +201,11 @@ def _path_as_base64(path: Path) -> str:
 
 async def transcribe_chat_audio(
     conversation: list[dict[str, Any]],
-    audios: list[MediaPayload],
+    model_path: Path,
+    media: MediaPayloads,
     settings: VllmMediaSettings,
+    *,
+    video_message: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     try:
         profile = load_audio_transcription_models().get(settings.audio_asr_profile)
@@ -205,47 +214,138 @@ async def transcribe_chat_audio(
     if not isinstance(profile, TritonAudioTranscriptionModel):
         raise VllmMediaProcessingError("The configured chat ASR profile must refer to a Triton ASR model", 503)
 
-    if settings.temp_dir is not None:
-        settings.temp_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="triton-chat-audio-", dir=settings.temp_dir) as directory:
-        decoded = await run_cpu(
-            _decode_audio_attachments, audios, Path(directory), settings,
-            max_clip_seconds=profile.max_duration_seconds,
+    videos = []
+    if video_message is not None:
+        video_only = extract_media_payloads([video_message])
+        video_only = MediaPayloads(images=[], videos=video_only.videos, audios=[], pdfs=[],
+                                   order=["video"] * len(video_only.videos))
+        if any(video.format not in {"mp4", "mov", "webm", "mkv"} for video in video_only.videos):
+            raise VllmMediaProcessingError("Video audio transcription supports MP4, MOV, WebM and MKV")
+        videos = (await materialize_native_remote_media(model_path, video_only)).videos
+
+    audio_clips, video_tracks = await run_cpu(
+        _decode_chat_audio, media.audios, videos, settings, profile.max_duration_seconds,
+    )
+
+    audio_transcripts = []
+    for clip in audio_clips:
+        transcript = await _transcribe_chat_track(clip, profile)
+        audio_transcripts.append(
+            f"[Audio transcript]\n{transcript}" if transcript else "[Audio transcript: no speech recognized]"
         )
 
-    transcripts = []
-    for audio in decoded:
+    video_transcripts = []
+    try:
+        async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
+            for index, track in enumerate(video_tracks, start=1):
+                if track is None:
+                    video_transcripts.append(None)
+                    continue
+                transcript = await _transcribe_chat_track(track, profile)
+                label = f"Video {index} audio transcript"
+                video_transcripts.append(f"[{label}]\n{transcript}" if transcript else f"[{label}: no speech recognized]")
+    except TimeoutError as exc:
+        raise GenerationTimeout("video_audio_transcription_timeout") from exc
+    return await run_cpu(
+        _insert_chat_transcripts, conversation, audio_transcripts, videos, video_transcripts, video_message,
+    )
+
+
+def _decode_chat_audio(
+    audios: list[MediaPayload], videos: list[MediaPayload], settings: VllmMediaSettings, max_clip_seconds: int,
+) -> tuple[list[ndarray], list[ndarray | None]]:
+    audio_clips = []
+    if audios:
+        if settings.temp_dir is not None:
+            settings.temp_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="triton-chat-audio-", dir=settings.temp_dir) as directory:
+            audio_clips = _decode_audio_attachments(
+                audios, Path(directory), settings, max_clip_seconds=max_clip_seconds,
+            )
+
+    remaining = settings.audio_max_seconds * AUDIO_SAMPLE_RATE - sum(clip.size for clip in audio_clips)
+    tracks = []
+    max_video_bytes = _positive_int(os.environ.get("VLLM_MULTIMODAL_MAX_MEDIA_BYTES"), _DEFAULT_NATIVE_MEDIA_BYTES)
+    for index, video in enumerate(videos, start=1):
+        checkpoint()
+        padding = 2 if video.data.endswith("==") else int(video.data.endswith("="))
+        if len(video.data) // 4 * 3 - padding > max_video_bytes:
+            raise VllmMediaProcessingError(f"Video {index} exceeds {max_video_bytes} bytes", 413)
         try:
-            result = await transcribe_with_triton(audio, profile)
-        except HTTPException:
-            raise
-        except Exception as exc:
-            raise VllmMediaProcessingError("The ASR model could not transcribe the audio attachment", 502) from exc
-        transcripts.append(
-            f"[Audio transcript]\n{result.text}" if result.text.strip() else "[Audio transcript: no speech recognized]"
-        )
-    return _replace_audio_with_transcripts(conversation, transcripts)
+            with io.BytesIO(base64.b64decode(video.data, validate=True)) as source:
+                track = decode_audio(source, max_samples=remaining)
+        except NoAudioStream:
+            tracks.append(None)
+            continue
+        except AudioDurationError as exc:
+            raise VllmMediaProcessingError(
+                f"Total audio duration exceeds the configured maximum of {settings.audio_max_seconds} seconds",
+                status_code=413,
+            ) from exc
+        except ValueError as exc:
+            raise VllmMediaProcessingError(f"Cannot decode the audio track of video {index}") from exc
+        remaining -= track.size
+        tracks.append(track)
+    return audio_clips, tracks
 
 
-def _replace_audio_with_transcripts(
-    conversation: list[dict[str, Any]], transcripts: list[str],
+async def _transcribe_chat_track(audio: ndarray, profile: TritonAudioTranscriptionModel) -> str:
+    # Balance the segments so a track just over the clip limit does not leave
+    # a final segment shorter than the model's audio analysis window.
+    max_samples = profile.max_duration_seconds * AUDIO_SAMPLE_RATE
+    segment_count = (audio.size + max_samples - 1) // max_samples
+    texts = []
+    try:
+        for index in range(segment_count):
+            start = index * audio.size // segment_count
+            stop = (index + 1) * audio.size // segment_count
+            result = await transcribe_with_triton(audio[start:stop], profile)
+            if result.text.strip():
+                texts.append(result.text)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise VllmMediaProcessingError("The ASR model could not transcribe the audio attachment", 502) from exc
+    return " ".join(texts)
+
+
+def _insert_chat_transcripts(
+    conversation: list[dict[str, Any]],
+    audio_transcripts: list[str],
+    videos: list[MediaPayload],
+    video_transcripts: list[str | None],
+    video_message: dict[str, Any] | None,
 ) -> list[dict[str, Any]]:
-    remaining = iter(transcripts)
+    audios = iter(audio_transcripts)
+    video_parts = iter(zip(videos, video_transcripts, strict=True))
     updated = []
     for message in conversation:
         content = message.get("content")
-        if not isinstance(content, list) or not any(part.get("type") == "audio" for part in content):
+        if not isinstance(content, list):
             updated.append(message)
             continue
-        parts = [
-            {"type": "text", "text": next(remaining)} if part.get("type") == "audio" else part
-            for part in content
-        ]
-        if all(part.get("type") == "text" for part in parts):
-            content = "\n".join(part["text"] for part in parts if part.get("text"))
-        else:
-            content = parts
-        updated.append({**message, "content": content})
+        parts = []
+        for part in content:
+            if part.get("type") == "audio":
+                parts.append({"type": "text", "text": next(audios)})
+            elif message is video_message and part.get("type") == "video":
+                video, transcript = next(video_parts)
+                if part["video"].startswith(("http://", "https://")):
+                    # Retain downloaded bytes for video budgeting and visual
+                    # decoding without fetching the attachment again.
+                    part = {**part, "video": f"data:video/{video.format};base64,{video.data}"}
+                parts.append(part)
+                if transcript is not None:
+                    parts.append({"type": "text", "text": transcript})
+            else:
+                parts.append(part)
+        if parts == content:
+            updated.append(message)
+            continue
+        visible = "\n".join(part["text"] for part in parts if part.get("text")) if all(
+            part.get("type") == "text" for part in parts
+        ) else parts
+        updated.append({**message, "content": visible})
     return updated
 
 
@@ -258,10 +358,12 @@ async def prepare_vllm_media_conversation(
     sampling_parameters: dict[str, Any],
     settings: VllmMediaSettings | None = None,
     pdf_embedding: PdfEmbeddingContext | None = None,
+    *,
+    instruction_conversation: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Convert unsupported Triton vLLM media to image/text map-reduce input."""
     settings = settings or load_vllm_media_settings(model_path)
-    user_request = _latest_user_text(conversation)
+    user_request = _latest_user_text(conversation if instruction_conversation is None else instruction_conversation)
     system_messages = _system_text_messages(conversation)
     summaries: list[MediaSummary] = []
 

@@ -1,10 +1,13 @@
-# GigaAM-Multilingual-v2 on Triton GPU
+# GigaAM-Multilingual-v2 on Triton
 
 **Language:** English | [Русский](README.ru.md)
 
 This full-context RNNT profile runs inside Triton through the Python backend.
-The encoder and decoder use ONNX Runtime CUDA, with the GPU selected by Triton.
-The model package targets Linux x86-64, CPython 3.12, CUDA 13 and cuDNN 9.
+The model package targets Linux x86-64 and CPython 3.12. The supplied
+configuration runs on the GPU selected by Triton and uses CUDA 13 and cuDNN 9.
+To serve on CPU, set `instance_group [{ kind: KIND_CPU count: 1 }]` in
+`config.pbtxt`. The adapter uses the same FP32 graphs with
+`CPUExecutionProvider`, two intra-op threads, and CPU audio preprocessing.
 
 ## Prepare the model package
 
@@ -95,9 +98,10 @@ count in `audio_lengths` (INT64), and an optional `LANGUAGE` (BYTES). They retur
 `text` and uses the model's default language. The direct `LANGUAGE` input can
 select a language for an individual Triton request.
 
-Check `READY`, the startup log for positive CUDA node assignments, and parity
-with a CPU reference. Verify both output heads, empty text on silence, and
-`INVALID_ARGUMENT` for a mismatched length or a clip beyond the profile limit.
+Check `READY` and the provider in the startup log. For GPU, also check
+positive CUDA node assignments and parity with a CPU reference. Verify both
+output heads, empty text on silence, and `INVALID_ARGUMENT` for a mismatched
+length or a clip beyond the profile limit.
 
 For the outcome of requests handled by this model, use
 `triton_asr_requests_total{model,version,instance,outcome}` with `success`,
@@ -125,3 +129,6 @@ through Triton. The chat model receives the transcript in the corresponding
 content position and starts its response after transcription. The example
 profile limits each attachment to 25 seconds. The chat model's aggregate audio
 limit also applies. [Audio settings](../../docs/configuration.md#gatewayjson)
+
+For the audio track of a `video_url` attachment, also set
+`vllm_multimodal.video_audio_transcription` to `true`.

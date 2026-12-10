@@ -99,6 +99,7 @@ class VllmMediaSettings:
     audio_stride_length_seconds: float
     temp_dir: Path | None
     audio_asr_profile: str = ""
+    video_audio_transcription: bool = False
 
 
 @dataclass(frozen=True)
@@ -147,6 +148,9 @@ def load_vllm_media_settings(model_path: Path) -> VllmMediaSettings:
         os.environ.get("VLLM_MULTIMODAL_MAX_AUDIO_SECONDS"), DEFAULT_AUDIO_MAX_SECONDS,
     )
     audio_asr_profile = configured.get("audio_asr_profile")
+    video_audio_transcription = configured.get("video_audio_transcription", False)
+    if not isinstance(video_audio_transcription, bool):
+        raise VllmMediaProcessingError("vllm_multimodal.video_audio_transcription must be a boolean", 500)
 
     return VllmMediaSettings(
         max_model_len=_positive_int(model_json.get("max_model_len"), 8192),
@@ -351,6 +355,7 @@ def load_vllm_media_settings(model_path: Path) -> VllmMediaSettings:
         ),
         temp_dir=Path(temp_dir_value) if temp_dir_value else None,
         audio_asr_profile=str(audio_asr_profile).strip() if audio_asr_profile is not None else "",
+        video_audio_transcription=video_audio_transcription,
     )
 
 

@@ -13,6 +13,8 @@ import triton_python_backend_utils as pb_utils
 
 
 CUDA_EP = "CUDAExecutionProvider"
+CPU_EP = "CPUExecutionProvider"
+CPU_THREADS = 2
 OUTCOMES = ("success", "invalid_argument", "error")
 
 
@@ -55,9 +57,9 @@ class TritonPythonModel:
         self._outcome_metrics = {}
 
     def initialize(self, args):
-        if args["model_instance_kind"] != "GPU":
-            raise RuntimeError("The GPU package requires a KIND_GPU model instance")
-        device_id = int(args["model_instance_device_id"])
+        instance_kind = args["model_instance_kind"]
+        if instance_kind not in {"CPU", "GPU"}:
+            raise RuntimeError("GigaAM requires a KIND_CPU or KIND_GPU model instance")
         base_dir = Path(__file__).resolve().parent
         runtime_dir = base_dir / "runtime"
         sys.path.insert(0, str(runtime_dir))
@@ -68,31 +70,44 @@ class TritonPythonModel:
         from gigaam.onnx_utils import infer_onnx, load_onnx
 
         if not Path(ort.__file__).resolve().is_relative_to(runtime_dir):
-            raise RuntimeError("The model-local onnxruntime-gpu package is required")
-        if not torch.cuda.is_available() or not 0 <= device_id < torch.cuda.device_count():
-            raise RuntimeError(f"CUDA device {device_id} assigned by Triton is unavailable")
-        if CUDA_EP not in ort.get_available_providers():
-            raise RuntimeError("The model-local ONNX Runtime lacks CUDAExecutionProvider")
+            raise RuntimeError("The model-local ONNX Runtime package is required")
 
         config = json.loads(args["model_config"])["parameters"]
         graph_version = config["model_version"]["string_value"]
         max_seconds = int(config["max_duration_seconds"]["string_value"])
-        self.sessions, self.config = load_onnx(
-            base_dir / "graphs",
-            graph_version,
-            session_factory=functools.partial(create_cuda_session, ort, device_id=device_id),
-        )
-        cuda_nodes = cuda_assignment_counts(self.sessions)
-        self.preprocessor = instantiate(self.config.preprocessor).to(f"cuda:{device_id}").eval()
+        if instance_kind == "CPU":
+            if CPU_EP not in ort.get_available_providers():
+                raise RuntimeError("The model-local ONNX Runtime lacks CPUExecutionProvider")
+            torch.set_num_threads(CPU_THREADS)
+            self.sessions, self.config = load_onnx(
+                base_dir / "graphs", graph_version, provider=CPU_EP, num_threads=CPU_THREADS,
+            )
+            for graph in ("encoder", "advance"):
+                if self.sessions[graph].get_providers() != [CPU_EP]:
+                    raise RuntimeError(f"GigaAM {graph} did not select CPUExecutionProvider")
+            device = "cpu"
+            placement = f"{CPU_EP} with {CPU_THREADS} threads"
+        else:
+            device_id = int(args["model_instance_device_id"])
+            if not torch.cuda.is_available() or not 0 <= device_id < torch.cuda.device_count():
+                raise RuntimeError(f"CUDA device {device_id} assigned by Triton is unavailable")
+            if CUDA_EP not in ort.get_available_providers():
+                raise RuntimeError("The model-local ONNX Runtime lacks CUDAExecutionProvider")
+            self.sessions, self.config = load_onnx(
+                base_dir / "graphs", graph_version,
+                session_factory=functools.partial(create_cuda_session, ort, device_id=device_id),
+            )
+            device = f"cuda:{device_id}"
+            cuda_nodes = cuda_assignment_counts(self.sessions)
+            placement = f"{CUDA_EP} CUDA device {device_id}, assigned graph nodes: {cuda_nodes}"
+        self.preprocessor = instantiate(self.config.preprocessor).to(device).eval()
         self.infer_onnx = torch.inference_mode()(infer_onnx)
         self.min_samples = int(self.config.preprocessor.n_fft)
         self.max_samples = max_seconds * int(self.config.preprocessor.sample_rate)
         self.default_language = self.config.onnx_default_language
         self.languages = set(self.config.language_conditioning.languages) | {"auto"}
         self._initialize_outcome_metrics(args)
-        pb_utils.Logger.log_info(
-            f"GigaAM {CUDA_EP} CUDA device {device_id}, assigned graph nodes: {cuda_nodes}"
-        )
+        pb_utils.Logger.log_info(f"GigaAM {placement}")
 
     def _initialize_outcome_metrics(self, args):
         labels = {

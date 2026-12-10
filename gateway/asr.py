@@ -32,6 +32,10 @@ class AudioInputError(ValueError):
     """An invalid or oversized audio upload."""
 
 
+class NoAudioStream(AudioInputError):
+    """The media container has no audio track."""
+
+
 class AudioDurationError(AudioInputError):
     """The decoded audio exceeds its allowed number of samples."""
 
@@ -114,7 +118,7 @@ def decode_audio(audio_file: BinaryIO, *, max_samples: int | None = None) -> np.
             options={"format_whitelist": _AUDIO_DEMUXERS, "protocol_whitelist": "pipe"},
         ) as container:
             if not container.streams.audio:
-                raise AudioInputError("The file does not contain an audio stream")
+                raise NoAudioStream("The file does not contain an audio stream")
             resampler = av.AudioResampler(format="flt", layout="mono", rate=AUDIO_SAMPLE_RATE)
             for frame in container.decode(audio=0):
                 checkpoint()

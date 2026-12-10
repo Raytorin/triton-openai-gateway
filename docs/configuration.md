@@ -207,6 +207,7 @@ example is [`examples/gateway.vllm-multimodal.json`](../examples/gateway.vllm-mu
     "pdf_chunk_pages": 2,
     "video_fps": 1.0,
     "video_max_frames": 32,
+    "video_audio_transcription": false,
     "audio_asr_profile": "",
     "audio_asr_model": "",
     "audio_max_seconds": 600
@@ -251,13 +252,23 @@ transcript is marked as no speech recognized. Chat completion and SSE start
 after transcription. An unknown alias or a profile with a different backend
 returns HTTP 503 on audio requests. [GigaAM setup](../examples/gigaam-multilingual-v2/README.md#chat-completions)
 
+To analyze video and speech from one Chat Completions attachment, set
+`vllm_multimodal.video_audio_transcription` to `true` together with
+`audio_asr_profile`. Send one `video_url` in MP4, MOV, WebM, or MKV in the
+latest user message. The Gateway transcribes the first audio track and adds
+its text next to the video. Videos without an audio track go through the
+usual video processing. The setting defaults to `false`.
+
 For Chat requests that transcribe attachments before generation,
 `vllm_multimodal.audio_max_seconds` limits
-the total decoded duration across all audio attachments. The default is 600 seconds.
+the total decoded duration across video audio tracks and separate audio
+attachments. The default is 600 seconds.
 `VLLM_MEDIA_AUDIO_MAX_SECONDS` overrides the model setting. Both are capped by
 `VLLM_MULTIMODAL_MAX_AUDIO_SECONDS`. The Triton profile's
-`max_duration_seconds` also limits each decoded attachment. Exceeding either
-limit returns HTTP 413 before inference.
+`max_duration_seconds` limits each separate audio attachment. Longer video
+tracks are transcribed in consecutive clips within that limit. A request
+that exceeds its applicable limit returns HTTP 413 before inference. The
+video ASR calls share a `REQUEST_TIMEOUT_SECONDS` deadline before generation.
 
 ### Hybrid And Sparse Embeddings
 

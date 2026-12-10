@@ -208,6 +208,7 @@ Triton 26.10/vLLM `structured_outputs` для backend `vllm` и
     "pdf_chunk_pages": 2,
     "video_fps": 1.0,
     "video_max_frames": 32,
+    "video_audio_transcription": false,
     "audio_asr_profile": "",
     "audio_asr_model": "",
     "audio_max_seconds": 600
@@ -253,15 +254,24 @@ Triton 26.10/vLLM `structured_outputs` для backend `vllm` и
 При неизвестном псевдониме или другом backend запрос с аудио получает HTTP 503.
 [Подключение GigaAM](../examples/gigaam-multilingual-v2/README.ru.md#chat-completions)
 
+Чтобы анализировать видеоряд и речь из одного файла в Chat Completions,
+включите `vllm_multimodal.video_audio_transcription` и задайте
+`audio_asr_profile`. Передайте одно вложение `video_url` в MP4, MOV, WebM
+или MKV в последнем сообщении пользователя. Gateway распознает первую звуковую
+дорожку и добавит текст рядом с видео. Видео без звуковой дорожки обрабатывается
+как обычно. По умолчанию настройка выключена.
+
 Когда Chat распознаёт аудиовложения перед генерацией,
 `vllm_multimodal.audio_max_seconds`
-ограничивает суммарную длительность всех декодированных аудиовложений.
+ограничивает суммарную длительность звуковых дорожек и отдельных аудиовложений.
 По умолчанию действует лимит 600 секунд. Переменная
 `VLLM_MEDIA_AUDIO_MAX_SECONDS` имеет приоритет над настройкой модели.
 Верхнюю границу задаёт `VLLM_MULTIMODAL_MAX_AUDIO_SECONDS`. Параметр
 `max_duration_seconds` профиля Triton дополнительно ограничивает каждое
-декодированное аудиовложение. При превышении любого лимита Gateway возвращает
-HTTP 413 до инференса.
+отдельное аудиовложение. Звуковая дорожка видео делится на фрагменты в пределах
+этого лимита. При превышении лимита для запроса Gateway возвращает HTTP 413 до
+инференса. Все вызовы ASR для видео укладываются в общий
+`REQUEST_TIMEOUT_SECONDS` до начала генерации.
 
 ### Гибридные и sparse embeddings
 
