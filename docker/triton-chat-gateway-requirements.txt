@@ -11,7 +11,7 @@ jsonschema==4.26.0
 referencing==0.37.0
 uvicorn[standard]==0.54.0
 compressed-tensors==0.17.0
-accelerate==1.14.0
+accelerate==1.15.0
 pillow==13.0.0
 pymupdf==2.2
 qwen-vl-utils[decord]==0.0.14
