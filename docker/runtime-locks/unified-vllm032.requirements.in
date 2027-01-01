@@ -11,5 +11,5 @@ protobuf==6.33.6
 python-rapidjson==1.26
 qwen-vl-utils[decord]==0.0.14
 soundfile==0.14.0
-soxr==1.1.0
+soxr==1.2.0
 tritonclient[grpc]==2.74.0
