@@ -2,4 +2,4 @@
 # SPDX-License-Identifier: Apache-2.0
 # Isolated compatibility environment: LiteLLM requires newer httpx than runtime.
 openai==3.65.0
-litellm==1.112.2
+litellm==1.115.1
